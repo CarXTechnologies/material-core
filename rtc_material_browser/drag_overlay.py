@@ -34,6 +34,10 @@ class Windows:
         pointer = ctypes.POINTER
         void = ctypes.c_void_p
         self.foreground = function(user, "GetForegroundWindow", win.HWND)
+        self.cursor = function(user, "GetCursorPos", win.BOOL, pointer(win.POINT))
+        self.key_state = function(user, "GetAsyncKeyState", win.SHORT, ctypes.c_int)
+        self.window_at = function(user, "WindowFromPoint", win.HWND, win.POINT)
+        self.metrics = function(user, "GetSystemMetrics", ctypes.c_int, ctypes.c_int)
         self.owner_pid = function(user, "GetWindowThreadProcessId", win.DWORD, win.HWND, pointer(win.DWORD))
         self.client = function(user, "GetClientRect", win.BOOL, win.HWND, pointer(win.RECT))
         self.client_to_screen = function(user, "ClientToScreen", win.BOOL, win.HWND, pointer(win.POINT))
@@ -57,47 +61,86 @@ class Windows:
                                win.UINT, pointer(void), win.HANDLE, win.DWORD)
 
 
+    def belongs_to_blender(self, handle):
+        pid = win.DWORD()
+        return bool(handle and self.owner_pid(handle, ctypes.byref(pid)) and pid.value == os.getpid())
+
+    def primary_down(self):
+        button = 2 if self.metrics(23) else 1  # SM_SWAPBUTTON
+        return bool(self.key_state(button) & 0x8000)
+
+    def client_geometry(self, handle):
+        rect, origin = win.RECT(), win.POINT()
+        if self.client(handle, ctypes.byref(rect)) and self.client_to_screen(handle, ctypes.byref(origin)):
+            if rect.right > 0 and rect.bottom > 0:
+                return origin.x, origin.y, rect.right, rect.bottom
+        return None
+
+    def drag_sample(self, window, source):
+        desktop = win.POINT()
+        geometry = self.client_geometry(source)
+        if not geometry or not self.belongs_to_blender(self.foreground()) or not self.cursor(ctypes.byref(desktop)):
+            return None
+        left, top, width, height = geometry
+        pointer = (round((desktop.x - left) * window.width / width),
+                   round((top + height - 1 - desktop.y) * window.height / height))
+        return desktop, pointer, self.primary_down()
+
+    def drop_location(self, windows, desktop):
+        handle = self.window_at(desktop)
+        if not self.belongs_to_blender(handle) or not (geometry := self.client_geometry(handle)):
+            return None
+        left, top, width, height = geometry
+        x, y = desktop.x - left, top + height - 1 - desktop.y
+        if 0 <= x < width and 0 <= y < height:
+            bottom = self.metrics(79) - top - height  # SM_CYVIRTUALSCREEN
+            for window in windows:
+                if (window.x, window.y, window.width, window.height) == (left, bottom, width, height):
+                    return window, x, y
+        return None
+
+
 @lru_cache(maxsize=1)
 def get_api():
     return Windows()
 
 
-def frame(width, height, title, preview, accent):
+def frame(width, height, title, preview, accent, ui_scale=1.0):
     image = Image.new("RGBA", (width + 8, height + 10))
     draw = ImageDraw.Draw(image)
     draw.rounded_rectangle((4, 5, width + 5, height + 8), 10, fill=(0, 0, 0, 115))
     outline = tuple(round(channel * 255) for channel in accent)
     draw.rounded_rectangle((0, 0, width, height), 9, fill=(29, 39, 42, 255), outline=outline, width=1)
-    if preview:
+    padding, caption = round(6 * ui_scale), round(32 * ui_scale)
+    if preview and width > 2 * padding and height > caption:
         try:
             with Image.open(preview) as source:
-                thumb = ImageOps.contain(source.convert("RGBA"), (width - 12, height - 32))
-            image.alpha_composite(thumb, ((width - thumb.width) // 2, 6))
+                thumb = ImageOps.contain(source.convert("RGBA"), (width - 2 * padding, height - caption))
+            image.alpha_composite(thumb, ((width - thumb.width) // 2, padding))
         except (OSError, ValueError):
             pass
     try:
         path = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "Fonts" / "segoeui.ttf"
-        font = ImageFont.truetype(str(path), max(10, min(14, width // 9)))
+        font = ImageFont.truetype(str(path), max(1, round(ui_scale * max(10, min(14, width / ui_scale / 9)))))
     except OSError:
         font = ImageFont.load_default()
     label = title
-    while label and draw.textlength(label, font=font) > width - 15:
+    while label and draw.textlength(label, font=font) > width - round(15 * ui_scale):
         label = label[:-2].rstrip("…") + "…" if len(label) > 2 else ""
-    draw.text((7, height - 23), label, font=font, fill=(234, 245, 241, 255))
+    draw.text((round(7 * ui_scale), height - round(23 * ui_scale)), label, font=font, fill=(234, 245, 241, 255))
     return image
 
 
 class DragOverlay:
     @classmethod
-    def create(cls, window, bounds, title, preview, accent):
+    def create(cls, window, bounds, title, preview, accent, ui_scale=1.0):
         api = get_api()
         owner = api.foreground()
-        pid = win.DWORD()
-        if not owner or not api.owner_pid(owner, ctypes.byref(pid)) or pid.value != os.getpid():
+        if not api.belongs_to_blender(owner):
             return None
         overlay = cls(api, owner)
         try:
-            overlay.initialize(window, bounds, title, preview, accent)
+            overlay.initialize(window, bounds, title, preview, accent, ui_scale)
         except (OSError, ValueError, TypeError):
             overlay.close()
             return None
@@ -123,10 +166,10 @@ class DragOverlay:
         point.y += round((window.height - y - height) * scale_y)
         return point, max(48, round(width * scale_x)), max(40, round(height * scale_y))
 
-    def initialize(self, window, bounds, title, preview, accent):
+    def initialize(self, window, bounds, title, preview, accent, ui_scale):
         api = self.api
         point, width, height = self.position(window, bounds)
-        image = self.image = frame(width, height, title, preview, accent)
+        image = self.image = frame(width, height, title, preview, accent, ui_scale * width / max(1, bounds[2]))
         self.handle = api.create(0x080800A0, "STATIC", None, 0x80000000,
                                  point.x, point.y, image.width, image.height,
                                  self.owner, None, None, None)
@@ -171,7 +214,7 @@ class DragOverlay:
     def move(self, window, bounds, pointer, *, allow_outside=False):
         x, y = pointer
         inside = 0 <= x < window.width and 0 <= y < window.height
-        if self.api.foreground() != self.owner or not (inside or allow_outside):
+        if not self.api.belongs_to_blender(self.api.foreground()) or not (inside or allow_outside):
             if self.visible:
                 self.api.show(self.handle, 0)
                 self.visible = False

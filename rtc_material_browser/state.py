@@ -8,17 +8,19 @@ import uuid
 
 import bpy
 import PIL
+from PIL import Image
 
-from . import catalog, layers, previews, search, svn_authors
+from . import catalog, layers, previews, recipes, search, svn_authors, texture_roles
 from .appearance import tr
 from .paths import CatalogPaths, absolute, find_svn, readable_path
-from .shared_data import FAVORITES, IGNORE_LIST, SharedCatalog, legacy_metadata_directory
+from .shared_data import FAVORITES, IGNORE_LIST, REVIEW_LIST, SHARED_RECIPE, SharedCatalog, legacy_metadata_directory
 
 WORKER_STATUS = {
     "scan": "Indexing textures…",
     "author": "Reading SVN history…",
     "authors": "Caching SVN authors…",
     "strip": "Loading gallery thumbnails…",
+    "live_maps": "Loading texture maps…",
     "preview": "Loading texture preview…",
     "preview_exr": "Loading texture preview…",
     "layer_cover": "Preparing 4L preview…",
@@ -61,12 +63,23 @@ def clean_metadata(value):
     return clean
 
 
+def entry_metadata(entry, materials):
+    variants = [clean_metadata(materials[key]) for key in (entry["id"], *entry.get("aliases", ()))
+                if isinstance(materials.get(key), dict)]
+    if not variants:
+        return {}
+    if not variants[0].pop("confirmed_tags", False) and any("tags" in row for row in variants):
+        variants[0]["tags"] = sorted({tag for row in variants for tag in row.get("tags", ())})
+    return variants[0]
+
+
 class State:
     def __init__(self, config, *, auto_index=True, index_on_open=True):
         paths = CatalogPaths.from_preferences(config)
         self.root, self.cache, self.shared = paths.root, paths.cache, paths.covers
         self.exchange = SharedCatalog(paths.exchange, legacy_metadata_directory(self.root, self.shared))
         self.svn = find_svn(config, self.cache)
+        self.svn_paths = catalog.svn_watch_paths(self.root)
         self.shader = str(absolute(config.shader_path)) if config.shader_path else ""
         self.auto_index = auto_index
         self.entries = {}
@@ -77,10 +90,13 @@ class State:
         self.collections = {}
         self.presets = {}
         self.shared_presets = {}
+        self.variants = {}
         self.authors = {}
         self.author_errors = {}
         self.map_previews = {}
         self.map_thumbnails = {}
+        self.live_maps = {}
+        self.map_stamps = {}
         self.gallery_covers = {}
         self.queue = deque()
         self.job = None
@@ -120,7 +136,7 @@ class State:
         index = self.cache / catalog.COVER_INDEX
         favorites_file = self.cache / "favorites.json"
         authors_file = self.cache / svn_authors.CACHE_FILE
-        paths = (index, favorites_file, authors_file, self.presets_file, *self.exchange.watched_paths(),
+        paths = (index, favorites_file, authors_file, self.presets_file, *self.exchange.watched_paths(), *self.svn_paths,
                  *(self.cache / name for name in catalog.LEGACY_INDEXES))
         current = tuple((path, stamp(path)) for path in paths)
         if current == self.stamps:
@@ -128,13 +144,27 @@ class State:
         try:
             data = catalog.read_index(self.cache)
             entries = data.get("entries", []) if data.get("root") == os.path.normcase(str(self.root)) else []
+            recipes_changed = data.get("recipe_stamp", []) != catalog.recipe_stamp(self.exchange)
+            svn_changed = data.get("svn_stamp", []) != catalog.source_stamp(self.svn_paths)
             self.cover_current = (data.get("root") == os.path.normcase(str(self.root))
                                   and data.get("catalog_schema") == catalog.CATALOG_SCHEMA
                                   and data.get("cover_schema") == previews.SCHEMA
-                                  and data.get("cover_root") == os.path.normcase(str(self.shared)))
+                                  and data.get("cover_root") == os.path.normcase(str(self.shared))
+                                  and not (recipes_changed or svn_changed))
             shared = self.exchange.read_tags()
             collections = self.exchange.read_collections()
             ignored = self.exchange.read_ignored()
+            if self.stamps is not None and self.stamps[0] != current[0]:
+                for relative, previous_stamp in list(self.map_stamps.items()):
+                    if stamp(self.root / relative) != previous_stamp:
+                        self.map_previews.pop(relative, None)
+                        self.map_thumbnails.pop(relative, None)
+                        self.live_maps.pop(relative, None)
+                        self.map_stamps.pop(relative)
+            for entry in entries:
+                former = self.entries.get(entry["id"])
+                if former and former.get("preview_inputs") != entry.get("preview_inputs"):
+                    self.gallery_covers.pop(entry["id"], None)
             self.entries = {entry["id"]: entry for entry in entries}
             def indexing_settings(entries):
                 return {key: (value.get("layers"), value.get("shader_type")) for key, value in entries.items()
@@ -143,14 +173,15 @@ class State:
             old_layers = indexing_settings(self.metadata)
             self.metadata = {key: clean_metadata(value) for key, value in shared["materials"].items()
                              if isinstance(value, dict)}
+            saved_metadata = dict(self.metadata)
             for entry in entries:
-                if entry["id"] not in self.metadata:
-                    alternate = next((self.metadata[key] for key in entry.get("aliases", ()) if key in self.metadata), None)
-                    if alternate is not None:
-                        self.metadata[entry["id"]] = alternate
+                merged = entry_metadata(entry, saved_metadata)
+                if merged:
+                    self.metadata[entry["id"]] = merged
                 entry["kind"] = catalog.material_kind(entry, self.metadata.get(entry["id"], {}))
             new_layers = indexing_settings(self.metadata)
-            if self.auto_index and self.stamps is not None and old_layers != new_layers:
+            if (self.auto_index and self.stamps is not None
+                    and (old_layers != new_layers or recipes_changed or svn_changed)):
                 self.index()
             self.favorites = set(catalog.read_json(favorites_file, []))
             self.favorites.update(entry["id"] for entry in entries
@@ -162,13 +193,14 @@ class State:
                 for key, recipe in recipes.items():
                     self.shared_presets.setdefault(key, recipe)
             saved_entries = {}
-            source_aliases = {alias: (entry["id"], next(iter(entry["groups"])))
-                              for entry in entries for alias in entry.get("aliases", ())}
+            source_aliases = {}
+            for entry in entries:
+                for alias in entry.get("aliases", ()):
+                    source_aliases[alias] = entry if alias not in source_aliases else None
             recipes = {**self.presets, **self.shared_presets}
             for key, preset in reversed(tuple(recipes.items())):
                 try:
-                    refs = [source_aliases.get(source, (source, group)) if source not in self.entries else (source, group)
-                            for source, group in preset["refs"]]
+                    refs = layers.resolve_references(self.entries, source_aliases, preset)
                     record = layers.compose(self.entries, refs, key, preset["name"])
                     first = self.entries[refs[0][0]]
                 except (KeyError, TypeError, ValueError):
@@ -185,10 +217,16 @@ class State:
             preset_tags = {tag for key in saved_entries for tag in self.metadata.get(key, {}).get("tags", ())}
             self.tag_vocabulary = sorted(preset_tags.union(shared["tags"]))
             self.ignored = ignored
-            self.ignored.update(source_aliases[alias][0] for alias in tuple(ignored) if alias in source_aliases)
+            self.ignored.update(source_aliases[alias]["id"] for alias in tuple(ignored) if source_aliases.get(alias))
             self.collections = {key: (name, members) for key, (name, members, _) in collections.items()}
             for _, members in self.collections.values():
-                members.update(source_aliases[alias][0] for alias in tuple(members) if alias in source_aliases)
+                members.update(source_aliases[alias]["id"] for alias in tuple(members) if source_aliases.get(alias))
+            self.variants = {}
+            for entry in entries:
+                if family := entry.get("family"):
+                    self.variants.setdefault(family, []).append(entry)
+            for variants in self.variants.values():
+                variants.sort(key=lambda entry: (entry.get("folder_variant", 0), bool(entry.get("variant")), entry["name"].casefold()))
             self.search_fields = {}
             self.status = (tr("{count} materials", count=len(self.entries)) if self.entries
                            else tr("Click Index to scan this catalog."))
@@ -201,12 +239,14 @@ class State:
         custom = sorted(self.collections.items(), key=lambda item: item[1][0].casefold())
         options = [(FAVORITES, "Favorites")]
         if include_ignore:
-            options.append((IGNORE_LIST, "Ignore List"))
+            options.extend(((REVIEW_LIST, "Needs review"), (IGNORE_LIST, "Ignore List")))
         return [*options, *((key, name) for key, (name, _) in custom)]
 
     def collection_members(self, key):
         if key == FAVORITES:
             return self.favorites
+        if key == REVIEW_LIST:
+            return {key for key, entry in self.entries.items() if entry.get("issues")}
         if key == IGNORE_LIST:
             return self.ignored
         return self.collections.get(key, ("", set()))[1]
@@ -253,17 +293,26 @@ class State:
         if not name:
             raise ValueError("Enter a name for the 4L material.")
         current = catalog.read_json(self.presets_file, {})
+        shared, _ = self.exchange.read_recipes()
         if any(preset["name"].casefold() == name.casefold()
-               for preset in (*current.values(), *self.shared_presets.values())):
+               for preset in (*current.values(), *self.shared_presets.values(), *shared.values())):
             raise ValueError("A saved 4L material already uses that name.")
         key = f"preset::{uuid.uuid4().hex}"
         record = layers.compose(self.entries, refs, key, name)
-        recipe = {"name": name, "refs": record["layer_refs"]}
+        recipe = {"name": name, "refs": record["layer_refs"],
+                  "diffuse": [next(iter(group["maps"].get("Diffuse", ())), None)
+                              for group in record["groups"].values()]}
         if collection == FAVORITES:
             current[key] = {**recipe, "favorite": True, "tags": []}
             catalog.write_json(self.presets_file, current)
         else:
-            self.exchange.toggle_member(collection, key, (), recipe)
+            if record.get("blocking"):
+                raise ValueError("Resolve the unconfirmed texture maps in Edit recipe before applying.")
+            shared_recipe = recipes.from_record(record, list(record["groups"]))
+            self.exchange.save_recipe(shared_recipe)
+            if collection != SHARED_RECIPE:
+                self.exchange.toggle_member(collection, key, ())
+            self.index()
         self.refresh()
         if collection == FAVORITES:
             self.request_preset_cover(key, record)
@@ -283,13 +332,82 @@ class State:
         # Detect another edit or an SVN update that arrived while the dialog was open.
         current = self.exchange.read_tags()
         materials = current["materials"]
-        alternate = next((materials[alias] for alias in self.entries[key].get("aliases", ()) if alias in materials), {})
-        actual = materials.get(key, alternate)
-        if not isinstance(actual, dict) or clean_metadata(actual) != expected:
+        entry = self.entries[key]
+        actual = entry_metadata(entry, materials)
+        if actual != expected:
             raise ValueError("Shared metadata changed. Reopen the editor before saving.")
-        materials[key] = {**actual, **fields}
+        materials[key] = {**actual, **fields, **({"confirmed_tags": True} if "tags" in fields else {})}
         self.exchange.write_tags(current)
         self.refresh()
+
+    def validate_recipe_map(self, channel, value, former=None):
+        path = Path(value)
+        path = path.resolve().relative_to(self.root) if path.is_absolute() else Path(recipes.relative_path(value))
+        relative = path.as_posix()
+        if path.suffix.casefold() not in catalog.IMAGE_TYPES or (
+                not catalog.source_path(self.root, relative).is_file() and former != relative):
+            raise ValueError(f"{channel}: {value}")
+        if channel == "Normal" and texture_roles.texture_token(path.name)[3][0]:
+            raise ValueError("Use an OpenGL normal map in the recipe.")
+        return relative
+
+    def validate_recipe_maps(self, recipe, expected):
+        for slot, layer in enumerate(recipe["layers"]):
+            former = expected["layers"][slot]["maps"] if expected and slot < len(expected["layers"]) else {}
+            for channel, value in layer["maps"].items():
+                layer["maps"][channel] = self.validate_recipe_map(channel, value, former.get(channel))
+
+    def save_recipe(self, recipe, expected):
+        self.validate_recipe_maps(recipe, expected)
+        self.exchange.save_recipe(recipe, expected)
+        self.index()
+
+    def save_folder_recipe(self, recipe, expected, original):
+        current, _ = self.exchange.read_recipes()
+        if any(current.get(variant["id"]) != original.get(variant["id"]) for variant in recipe["variants"]):
+            raise ValueError("The shared recipe changed. Reopen it before saving.")
+        for variant in recipe["variants"]:
+            self.validate_recipe_maps(variant, original.get(variant["id"]))
+        self.exchange.save_folder_recipe(recipe, expected)
+        self.index()
+
+    def delete_saved_recipe(self, folder, folder_recipe, material_recipe):
+        if folder_recipe is not None:
+            self.exchange.delete_folder_recipe(folder, folder_recipe)
+        else:
+            self.exchange.delete_recipe(material_recipe)
+        self.index()
+
+    def folder_recipe_entries(self, entry):
+        folder = entry["folder"]
+        siblings = [item for item in self.entries.values() if item["folder"] == folder and (
+            item["id"] == entry["id"] or item.get("folder_variant") or (
+                not item.get("review_only") and (item["id"] == folder or item["id"].startswith(folder + "::"))))]
+        return sorted(siblings, key=lambda item: (
+            item.get("folder_variant", 10**9), bool(item.get("variant")), item["name"].casefold()))
+
+
+    def import_recipes(self, descriptor, data):
+        def locate(relative):
+            path = catalog.source_path(self.root, relative)
+            if path.suffix.casefold() in catalog.IMAGE_TYPES:
+                return [path.relative_to(self.root).as_posix()] if path.is_file() else []
+            if not path.parent.is_dir():
+                return []
+            return [child.relative_to(self.root).as_posix() for child in path.parent.iterdir()
+                    if child.is_file() and child.stem.casefold() == path.name.casefold()
+                    and child.suffix.casefold() in catalog.IMAGE_TYPES]
+
+        imported, skipped = recipes.import_export(descriptor, data, locate)
+        current, _ = self.exchange.read_recipes()
+        added = 0
+        for recipe in imported:
+            if recipe["id"] in current:
+                skipped += 1
+                continue
+            self.exchange.save_recipe(recipe)
+            added += 1
+        return added, skipped
 
     def matches(self, query, category, tag, collection):
         terms = search.parse(query)
@@ -300,6 +418,12 @@ class State:
         for key, entry in self.entries.items():
             if (key in self.ignored) != ignored_view:
                 continue
+            if entry.get("review_only") and members is None:
+                continue
+            if not terms and not collection and not tag and entry.get("family"):
+                variants = self.variants[entry["family"]]
+                if next((item for item in variants if item["id"] not in self.ignored), entry) is not entry:
+                    continue
             data = self.metadata.get(key, {})
             tags = data.get("tags", [])
             if category and entry["category"] != category or tag and not any(
@@ -321,7 +445,7 @@ class State:
     def enqueue(self, operation, key, *args, priority=False):
         request = operation, key, args
         queue, job = (self.author_queue, self.author_job) if operation in {"author", "authors"} else (self.queue, self.job)
-        if request not in queue and (job is None or job[0] != request):
+        if request not in queue and (operation == "scan" or job is None or job[0] != request):
             if priority:
                 queue.appendleft(request)
             else:
@@ -368,24 +492,50 @@ class State:
         self.enqueue("authors", "", self.svn, str(self.root), str(self.cache),
                      "1" if bpy.app.online_access else "0")
 
-    def preview(self, relative):
-        if not self.map_previews.get(relative, {}).get("path"):
-            self.map_previews.pop(relative, None)
-            operation = "preview_exr" if Path(relative).suffix.casefold() == ".exr" else "preview"
-            self.enqueue(operation, relative, str(self.root), str(self.cache), relative, "1024", priority=True)
+    def cached_preview(self, relative, edge):
+        try:
+            _, target = catalog.thumbnail_target(self.root, self.cache, relative, edge)
+            if target.is_file():
+                with Image.open(target) as image:
+                    return {"path": str(target), "size": image.info.get("source_size", "")}
+        except (OSError, ValueError):
+            pass
+        return None
 
-    def preview_strip(self, relatives):
-        needed = [path for path in dict.fromkeys(relatives)
-                  if path not in self.map_thumbnails and path not in self.map_previews]
+    def preview(self, relative):
+        if self.map_previews.get(relative, {}).get("path"):
+            return
+        self.map_stamps[relative] = stamp(self.root / relative)
+        exr = Path(relative).suffix.casefold() == ".exr"
+        if not exr and (cached := self.cached_preview(relative, 1024)):
+            self.map_previews[relative] = cached
+            return
+        self.map_previews.pop(relative, None)
+        operation = "preview_exr" if exr else "preview"
+        self.enqueue(operation, relative, str(self.root), str(self.cache), relative, "1024", priority=True)
+
+    def preview_strip(self, relatives, *, live=False):
+        storage, edge = (self.live_maps, 1024) if live else (self.map_thumbnails, 160)
+        needed = []
+        for path in dict.fromkeys(relatives):
+            if path in storage or self.map_previews.get(path, {}).get("path"):
+                continue
+            self.map_stamps[path] = stamp(self.root / path)
+            if cached := self.cached_preview(path, edge):
+                storage[path] = cached
+            else:
+                storage[path] = {}
+                needed.append(path)
         if needed:
-            self.map_thumbnails.update(dict.fromkeys(needed, {}))
-            self.enqueue("strip", "", str(self.root), str(self.cache), json.dumps(needed))
+            self.enqueue("live_maps" if live else "strip", "", str(self.root), str(self.cache),
+                         json.dumps(needed), priority=live)
 
     def gallery_cover(self, entry):
         key = entry["id"]
         if key not in self.gallery_covers:
             recipe = {"record": {field: entry[field] for field in ("kind", "groups")},
                       "metadata": self.metadata.get(key, {})}
+            recipe["record"]["recipe"] = entry.get("recipe", False)
             self.enqueue("gallery_cover", key, str(self.root), str(self.cache), json.dumps(recipe))
 
     def advance(self):
@@ -433,8 +583,9 @@ class State:
                     if preview is None:
                         raise ValueError("Blender did not return the OpenEXR preview.")
                     self.map_previews[key] = json.loads(preview)
-                if operation == "strip":
-                    self.map_thumbnails.update(json.loads(output))
+                if operation in {"strip", "live_maps"}:
+                    storage = self.live_maps if operation == "live_maps" else self.map_thumbnails
+                    storage.update(json.loads(output))
                 if operation == "gallery_cover":
                     result = json.loads(output)
                     self.gallery_covers[key] = self.cache / result["thumb"] if result["preview_type"] == "generated" else None
@@ -446,6 +597,10 @@ class State:
                     result = json.loads(output.strip().splitlines()[-1])
                     self.status = (tr("{count} materials", count=result["materials"]) + " · "
                                    + tr("{count} new previews", count=result["created"]))
+                    if result.get("review"):
+                        self.status += " · " + tr("{count} need review", count=result["review"])
+                    if result.get("recipe_errors"):
+                        self.status += " · " + result["recipe_errors"][0]
                     if result["placeholders"]:
                         self.status += " · " + tr("{count} unreadable", count=result["placeholders"])
                 if operation == "authors":

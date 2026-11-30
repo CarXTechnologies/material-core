@@ -34,7 +34,13 @@ void main() {
     vec2 planeFit = material.xy;
     int flags = int(material.z);
     vec3 eye = vec3(0.0, 0.0, 3.2);
-    vec3 ray = normalize(vec3(viewUV * (0.42 / magnification), -1.0));
+    vec2 frameAspect = bounds.zw / min(bounds.z, bounds.w);
+    vec2 lens = 0.42 * frameAspect;
+    if (planeView > 0.5) {
+        vec2 fitted = frameAspect * planeFit;
+        lens = frameAspect / (eye.z * max(fitted.x, fitted.y));
+    }
+    vec3 ray = normalize(vec3(viewUV * lens / magnification, -1.0));
     vec3 p;
     vec3 tangent;
     vec3 n;
@@ -105,7 +111,7 @@ class LivePreview:
         self.batch = None
         self.fallback = None
 
-    def draw(self, center, radius, textures, angles, zoom, plane, alpha):
+    def draw(self, center, half_size, textures, angles, zoom, plane, alpha):
         if self.shader is None:
             stage = gpu.types.GPUStageInterfaceInfo("rtc_gallery_preview")
             stage.smooth("VEC2", "viewUV")
@@ -121,7 +127,7 @@ class LivePreview:
             info.vertex_source("""
                 void main() {
                     viewUV = pos;
-                    gl_Position = mvp * vec4(bounds.xy + pos*bounds.z, 0.0, 1.0);
+                    gl_Position = mvp * vec4(bounds.xy + pos*bounds.zw, 0.0, 1.0);
                 }
             """)
             info.fragment_source(FRAGMENT)
@@ -132,7 +138,7 @@ class LivePreview:
         shader = self.shader
         shader.bind()
         shader.uniform_float("mvp", gpu.matrix.get_projection_matrix() @ gpu.matrix.get_model_view_matrix())
-        shader.uniform_float("bounds", (*center, radius, 0.0))
+        shader.uniform_float("bounds", (*center, *half_size))
         shader.uniform_float("controls", (*angles, zoom, float(plane)))
         width, height = textures["Diffuse"][1] if "Diffuse" in textures else (1, 1)
         flags = sum(1 << index for index, channel in enumerate(CHANNELS) if channel in textures)

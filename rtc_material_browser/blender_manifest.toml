@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "rtc_material_browser"
-version = "1.0.3"
+version = "1.0.15"
 name = "Material Core"
 tagline = "Browse SVN textures and apply RenderCore materials"
 maintainer = "RTC Tools"
@@ -15,7 +15,7 @@ wheels = [
 
 [permissions]
 files = "Read SVN textures and store the catalog and previews"
-network = "Read SVN history and download the SVN client when needed"
+network = "Read SVN history and check GitHub for updates"
 
 [build]
 paths_exclude_pattern = ["__pycache__/", "*.pyc", "*.blend1"]

@@ -17,6 +17,7 @@ class Painter:
         self.images = OrderedDict()
         self.batches = OrderedDict()
         self.image_bytes = 0
+        self.scale = 1.0
         self.uploads = 0
         self.pending = False
         self.solid = None
@@ -109,28 +110,36 @@ class Painter:
             self.round_rect(x - 8, y - 5, 16, 9, 2, color)
         elif icon in {"heart", "heart_filled"}:
             label = "♥" if icon == "heart_filled" else "♡"
-            blf.size(0, 16)
-            self.text(x - blf.dimensions(0, label)[0] / 2, y - 5, label, color, size=16)
+            self.text(x - self.text_width(label, 16) / 2, y - 5, label, color, size=16)
         elif icon == "back":
             self.stroke(x + 5, y, x - 5, y, color)
             self.stroke(x - 5, y, x - 1, y + 4, color)
             self.stroke(x - 5, y, x - 1, y - 4, color)
 
+    def text_width(self, label, size):
+        blf.size(0, max(1, round(size * self.scale)))
+        return blf.dimensions(0, label)[0] / self.scale
+
     def text(self, x, y, label, color=TEXT, size=13, width=None):
         label = str(label)
-        blf.size(0, size)
-        if width is not None and blf.dimensions(0, label)[0] > width:
+        blf.size(0, max(1, round(size * self.scale)))
+        if width is not None and blf.dimensions(0, label)[0] > width * self.scale:
             left, right = 0, len(label)
             while left < right:
                 mid = (left + right + 1) // 2
-                if blf.dimensions(0, label[:mid] + "…")[0] <= width:
+                if blf.dimensions(0, label[:mid] + "…")[0] <= width * self.scale:
                     left = mid
                 else:
                     right = mid - 1
             label = label[:left] + "…"
         blf.color(0, *color)
-        blf.position(0, x, y, 0)
-        blf.draw(0, label)
+        blf.position(0, x * self.scale, y * self.scale, 0)
+        if self.scale == 1.0:
+            blf.draw(0, label)
+        else:
+            with gpu.matrix.push_pop():
+                gpu.matrix.scale_uniform(1.0 / self.scale)
+                blf.draw(0, label)
 
     def image_texture(self, path):
         if not path:
@@ -161,22 +170,39 @@ class Painter:
         self.images.move_to_end(path)
         return self.images[path]
 
-    def image(self, path, x, y, width, height):
+    def image(self, path, x, y, width, height, *, zoom=1.0, offset=(0.0, 0.0)):
         cached = self.image_texture(path)
         if cached is None:
-            return
+            return False
         texture, (source_width, source_height) = cached
-        scale = min(width / source_width, height / source_height)
+        scale = min(width / source_width, height / source_height) * zoom
         iw, ih = round(source_width * scale), round(source_height * scale)
-        x += (width - iw) / 2
-        y += (height - ih) / 2
+        if iw < 1 or ih < 1:
+            return False
+        ix = x + (width - iw) / 2 + offset[0]
+        iy = y + (height - ih) / 2 + offset[1]
+        left, bottom = max(x, ix), max(y, iy)
+        right, top = min(x + width, ix + iw), min(y + height, iy + ih)
+        if right <= left or top <= bottom:
+            return False
         if self.texture is None:
             self.texture = gpu.shader.from_builtin("IMAGE")
         self.texture.bind()
         self.texture.uniform_sampler("image", texture)
+        if (left, bottom, right, top) == (ix, iy, ix + iw, iy + ih):
+            batch = self.quad(self.texture, ix, iy, iw, ih, textured=True)
+        else:
+            u0, u1 = (left - ix) / iw, (right - ix) / iw
+            v0, v1 = (bottom - iy) / ih, (top - iy) / ih
+            batch = self.batch(("image_crop", left, bottom, right, top, u0, v0, u1, v1), self.texture,
+                               lambda: {"pos": ((left, bottom), (right, bottom), (right, top), (left, top)),
+                                        "texCoord": ((u0, v0), (u1, v0), (u1, v1), (u0, v1))})
         gpu.state.blend_set("ALPHA")
-        self.quad(self.texture, x, y, iw, ih, textured=True).draw(self.texture)
-        gpu.state.blend_set("NONE")
+        try:
+            batch.draw(self.texture)
+        finally:
+            gpu.state.blend_set("NONE")
+        return True
 
     def close(self):
         self.images.clear()

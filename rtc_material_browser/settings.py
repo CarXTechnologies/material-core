@@ -1,8 +1,12 @@
 """Simple installation preferences and background catalog maintenance."""
+import json
+from pathlib import Path
+
 import bpy
+from bpy_extras.io_utils import ImportHelper
 from bpy.props import EnumProperty, FloatVectorProperty, StringProperty
 
-from . import appearance, state
+from . import appearance, state, updater
 from .appearance import tr
 from .canvas import BROWSERS
 from .paths import library_path
@@ -126,6 +130,7 @@ class RTC_Preferences(bpy.types.AddonPreferences):
     exchange_path: StringProperty(subtype="DIR_PATH", options={"HIDDEN"})
     shader_path: StringProperty(subtype="FILE_PATH", options={"HIDDEN"})
     svn_path: StringProperty(subtype="FILE_PATH", options={"HIDDEN"})
+    update_ssh_key: StringProperty(subtype="FILE_PATH", name="Git SSH key (optional)")
     accent_color: FloatVectorProperty(name="Accent color", subtype="COLOR_GAMMA", size=3, min=0.0, max=1.0,
                                       default=appearance.DEFAULT_ACCENT, update=update_appearance)
     language: EnumProperty(name="Language", items=(("EN", "English", ""), ("RU", "Русский", "")),
@@ -149,6 +154,7 @@ class RTC_Preferences(bpy.types.AddonPreferences):
         read.enabled = bool(target)
         read.operator("rtc.catalog_maintenance", text=tr("Read"), icon="INFO").action = "READ"
         row.operator("rtc.catalog_maintenance", text=tr("Cache SVN"), icon="DISK_DRIVE").action = "CACHE_SVN"
+        tools.operator("rtc.import_material_recipes", text=tr("Import RenderCore recipes"), icon="IMPORT")
         if target:
             entry, metadata = target
             tools.label(text=f'{tr("Read")} · {metadata.get("name") or entry["name"]}')
@@ -156,6 +162,58 @@ class RTC_Preferences(bpy.types.AddonPreferences):
             tools.label(text=tr("Open a material in Material Core to use Read."))
         if last_status:
             tools.label(text=tr(last_status), icon="TIME" if maintenance else "INFO")
+        updates = layout.box()
+        row = updates.row(align=True)
+        row.label(text=f"Material Core {updater.VERSION}")
+        action = row.row(align=True)
+        action.enabled = updater.job is None
+        action.operator("rtc.update_material_core", text=tr("Update"), icon="FILE_REFRESH")
+        updates.prop(self, "update_ssh_key", text=tr("Git SSH key (optional)"))
+        if updater.status:
+            updates.label(text=updater.status, icon="TIME" if updater.job else "INFO")
+
+
+class RTC_OT_import_material_recipes(bpy.types.Operator, ImportHelper):
+    bl_idname = "rtc.import_material_recipes"
+    bl_label = "Import RenderCore recipes"
+    filename_ext = ".prefabData"
+    filter_glob: StringProperty(default="*.prefabData", options={"HIDDEN"})
+
+    def execute(self, context):
+        try:
+            document = Path(self.filepath)
+            data = json.loads(document.read_text(encoding="utf-8-sig"))
+            config = state.preferences(context)
+            task = state.State(config, auto_index=False)
+            added, skipped = task.import_recipes(document, data)
+            if added:
+                # Reuse the maintenance task when the catalog has no open window.
+                if not any(browser.config.root == task.root for browser in BROWSERS.values()):
+                    if maintenance and maintenance.root == task.root:
+                        maintenance.index()
+                    elif maintenance is None or not maintenance.busy:
+                        start(config, "INDEX")
+            self.report({"INFO"}, tr("Imported: {added}. Skipped: {skipped}.", added=added, skipped=skipped))
+        except (OSError, TypeError, ValueError, AttributeError, KeyError) as error:
+            self.report({"WARNING"}, tr(str(error)))
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class RTC_OT_update_material_core(bpy.types.Operator):
+    bl_idname = "rtc.update_material_core"
+    bl_label = "Update Material Core"
+    bl_description = "Check GitHub and install a newer version of Material Core"
+
+    def execute(self, context):
+        config = state.preferences(context)
+        try:
+            updater.start(context, config.update_ssh_key)
+        except (OSError, ValueError) as error:
+            self.report({"WARNING"}, tr(str(error)))
+            return {"CANCELLED"}
+        redraw()
+        return {"FINISHED"}
 
 
 class RTC_OT_catalog_maintenance(bpy.types.Operator):

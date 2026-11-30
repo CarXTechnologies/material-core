@@ -24,6 +24,8 @@ def default_shader():
 
 
 def plan(record, metadata):
+    if record.get("blocking"):
+        raise ValueError("Resolve the unconfirmed texture maps in Edit recipe before applying.")
     kind = material_kind(record, metadata)
     groups = record["groups"]
     layers = layer_keys(record, metadata) if kind == "4L-mat" else list(groups)
@@ -35,7 +37,7 @@ def plan(record, metadata):
     images = {}
     for number, key in enumerate(layers, 1):
         for channel, candidates in groups[key]["maps"].items():
-            if channel == "Preview":
+            if channel not in {"Diffuse", "Normal", "Roughness", "Alpha", "aoMap", "Metalic", "Emission"}:
                 continue
             if kind == "4L-mat" and channel not in LAYER_CHANNELS:
                 continue

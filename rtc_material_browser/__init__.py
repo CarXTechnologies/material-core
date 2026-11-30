@@ -2,10 +2,11 @@
 import bpy
 from bpy.props import BoolProperty, StringProperty
 
-from . import layers, materials, settings, state
+from . import layers, materials, settings, state, updater
 from .appearance import tr
 from .paths import library_path
-from .settings import RTC_OT_catalog_maintenance, RTC_Preferences
+from .recipe_editor import RTC_OT_choose_recipe_texture
+from .settings import RTC_OT_catalog_maintenance, RTC_OT_import_material_recipes, RTC_OT_update_material_core, RTC_Preferences
 from .canvas import BROWSERS, RTC_OT_material_canvas, close_browsers, prepare_layout_undo, region_for, restore_saved_editors
 
 
@@ -137,8 +138,9 @@ def draw_image_header(self, context):
         self.layout.operator("rtc.open_catalog", text="Material Core", icon="ASSET_MANAGER")
 
 
-CLASSES = (RTC_Preferences, RTC_OT_catalog_maintenance, RTC_OT_material_canvas, RTC_OT_open_catalog,
-           RTC_OT_apply_catalog_material)
+CLASSES = (RTC_Preferences, RTC_OT_catalog_maintenance, RTC_OT_import_material_recipes, RTC_OT_update_material_core,
+           RTC_OT_material_canvas, RTC_OT_open_catalog,
+           RTC_OT_apply_catalog_material, RTC_OT_choose_recipe_texture)
 
 
 def register():
@@ -157,6 +159,7 @@ def register():
 
 
 def unregister():
+    updater.stop()
     settings.stop_maintenance()
     bpy.app.handlers.load_pre.remove(close_browsers)
     bpy.app.handlers.undo_pre.remove(prepare_layout_undo)

@@ -4,7 +4,6 @@ import math
 from pathlib import Path
 from time import monotonic
 
-import blf
 import bpy
 from bpy.props import StringProperty
 import gpu
@@ -13,10 +12,12 @@ from bpy_extras import view3d_utils
 from . import appearance, catalog, layers, materials, state
 from .appearance import BG, BUTTON, CARD, HOVER, LINE, MATTE, MUTED, PANEL, TEXT, mix_color, tr
 from .paths import library_path
-from .drag_overlay import DragOverlay
+from .display_scale import interface_scale
+from .drag_overlay import DragOverlay, get_api
 from .drawing import Painter
 from .live_preview import CHANNELS, LivePreview
 from .metadata_editor import MetadataEditor, NameEditor
+from .recipe_editor import FolderRecipeEditor
 
 HOVER_PREVIEW_DELAY = 0.65
 HOVER_TIME = 0.14
@@ -143,6 +144,7 @@ class Browser:
         self.collection_picker = None
         self.metadata_editor = None
         self.name_editor = None
+        self.recipe_editor = None
         self.collection_scroll = 0
         self.typing = False
         self.detail = self.map = None
@@ -150,6 +152,7 @@ class Browser:
         self.live = LivePreview()
         self.live_angles = (0.0, 0.0)
         self.live_zoom = 1.0
+        self.reset_map_view()
         self.live_plane = False
         self.live_layer = 0
         self.live_drag = None
@@ -169,6 +172,7 @@ class Browser:
         self.results_key = None
         self.results = []
         self.pressed = self.drag = None
+        self.native_drag = self.native_location = None
         self.pointer = (0, 0)
         self.drag_regions = set()
         self.drag_frame = 0.0
@@ -226,6 +230,7 @@ class Browser:
             marker["previous_image"] = previous
         for name in VIEW_FLAGS:
             setattr(editor, name, False)
+        self.tool_header_reset = False
         self.marker = marker
 
     def area(self):
@@ -265,6 +270,15 @@ class Browser:
             self.mouse = (-1, -1)
             return 0.1
         region = region_for(area)
+        if not self.tool_header_reset and any(r.type == "TOOL_HEADER" and r.height > 1 for r in area.regions):
+            # Blender can retain the duplicated tool header despite the hidden RNA flag.
+            editor = area.spaces.active
+            editor.show_region_tool_header = True
+            editor.show_region_tool_header = False
+            self.tool_header_reset = True
+            area.tag_redraw()
+        if self.painter.scale != interface_scale(self.window, bpy.context.preferences):
+            area.tag_redraw()
         if self.input is None and region is not None:
             with bpy.context.temp_override(window=self.window, area=area, region=region):
                 bpy.ops.rtc.material_canvas("INVOKE_DEFAULT")
@@ -286,6 +300,12 @@ class Browser:
             self.last_tick = now
             try:
                 if self.config.advance():
+                    entries = self.config.entries
+                    if self.detail and self.detail not in entries:
+                        self.detail = self.map = None
+                        self.reset_map_view()
+                    if self.pressed and self.pressed.key not in entries:
+                        self.clear_drag()
                     area.tag_redraw()
             except (OSError, ValueError) as error:
                 self.config.status = str(error)
@@ -302,6 +322,8 @@ class Browser:
         if area is None or not self.visible():
             return None
         now = monotonic()
+        if self.drag and self.native_drag:
+            self.track_native_drag(area, now)
         if self.drag:
             self.probe_drop_hover(now)
             if self.drag_overlay:
@@ -310,7 +332,7 @@ class Browser:
                 self.redraw_drag(now)
         else:
             area.tag_redraw()
-        if self.drop_probe_pending or now < self.motion_end:
+        if (self.drag and self.native_drag) or self.drop_probe_pending or now < self.motion_end:
             return 1 / (60 if self.drag else 45)
         return None
 
@@ -372,16 +394,19 @@ class Browser:
         return next((action for ix, iy, w, h, action in reversed(self.hits)
                      if ix <= x < ix + w and iy <= y < iy + h), None)
 
-    def hovered_card(self):
-        if (self.name_editor or self.metadata_editor or self.menu or self.card_menu or self.collection_picker
+    def catalog_card_under_pointer(self, *, include_buttons=False):
+        if (self.name_editor or self.metadata_editor or self.recipe_editor or self.menu or self.card_menu or self.collection_picker
                 or self.detail or self.typing or self.pressed or self.layer_press):
             return None
         action = self.action_at(self.mouse)
-        if action and action[0] == "card":
-            entry = self.config.entries.get(action[1])
-            if entry and self.config.cover(entry):
-                return action[1]
+        card_actions = {"card", "favorite", "folder"} if include_buttons else {"card"}
+        if action and action[0] in card_actions and action[1] in self.config.entries:
+            return action[1]
         return None
+
+    def hovered_card(self):
+        key = self.catalog_card_under_pointer()
+        return key if key is not None and self.config.cover(self.config.entries[key]) else None
 
     def clear_hover(self):
         was_visible = self.hover_preview is not None
@@ -443,7 +468,8 @@ class Browser:
             self.drop_probe_pending = False
             self.drop_probe_at = now + DROP_PROBE_INTERVAL
             try:
-                hit = self.drop_target(bpy.context, self.pointer)
+                location = self.native_location if self.native_drag else self.owner_drop_location(self.pointer)
+                hit = self.mesh_at_drop(bpy.context, location)
             except (ReferenceError, RuntimeError, ValueError):
                 hit = None
             self.set_drop_hover(hit is not None, now)
@@ -453,7 +479,7 @@ class Browser:
         level = ease_out(now - self.grab_started, GRAB_TIME)
         scale = (1.0 + 0.045 * level) * (1.0 - (1.0 - DROP_SCALE) * self.drop_strength(now))
         return (round(self.pointer[0] - self.drag.offset_x * scale),
-                round(self.pointer[1] - self.drag.offset_y * scale + 4 * level),
+                round(self.pointer[1] - self.drag.offset_y * scale + 4 * level * self.painter.scale),
                 round(self.drag.width * scale), round(self.drag.height * scale))
 
     def redraw_drag(self, now):
@@ -481,23 +507,27 @@ class Browser:
             self.drag_overlay.close()
             self.drag_overlay = None
         self.pressed = self.drag = None
+        self.native_drag = self.native_location = None
         self.layer_press = self.layer_drag = None
+        self.map_drag = None
         self.drop_hover = self.drop_probe_pending = False
         self.drop_from = self.drop_changed_at = self.drop_probe_at = 0.0
         self.redraw_drag(monotonic())
 
     def paint_viewport_drag(self):
         if self.drag and not self.drag_overlay and bpy.context.window == self.window and bpy.context.screen == self.screen:
-            self.paint_drag(bpy.context.region)
+            with gpu.matrix.push_pop():
+                gpu.matrix.scale_uniform(self.painter.scale)
+                self.paint_drag(bpy.context.region)
 
     def start_drag_overlay(self, bounds, title, preview):
-        self.drag_overlay = DragOverlay.create(self.window, bounds, title, preview, appearance.theme.accent)
+        self.drag_overlay = DragOverlay.create(self.window, bounds, title, preview, appearance.theme.accent, self.painter.scale)
         if self.drag_overlay:
             self.move_drag_overlay(bounds)
 
     def move_drag_overlay(self, bounds):
         try:
-            self.drag_overlay.move(self.window, bounds, self.pointer, allow_outside=bool(self.detached and self.drag))
+            self.drag_overlay.move(self.window, bounds, self.pointer, allow_outside=bool(self.drag and (self.detached or self.native_drag)))
         except OSError:
             self.drag_overlay.close()
             self.drag_overlay = None
@@ -510,6 +540,8 @@ class Browser:
             return
         entry = self.config.entries.get(grab.key)
         if entry:
+            scale = self.painter.scale
+            x, y, width, height = (value / scale for value in (x, y, width, height))
             self.painter.round_rect(x + 3, y - 5, width + 2, height + 2, 12, MATTE)
             self.paint_card(entry, x, y, width, height, 1.0, drag=True)
 
@@ -523,12 +555,20 @@ class Browser:
         if cover := self.config.cover(entry):
             p.image(cover, x + 7, y + 34 + lifted, width - 14, height - 43)
         badges = ["4L"] if entry["kind"] == "4L-mat" else []
-        if entry["kind"] == "Decal" or any(catalog.has_alpha(group) for group in entry["groups"].values()):
+        if entry["kind"] == "Decal" or (entry["kind"] == "4L-mat" and any(
+                group["maps"].get("Diffuse") and catalog.has_alpha(group) for group in entry["groups"].values())):
             badges.append("DL")
+        family = self.config.variants.get(entry.get("family"), ())
+        if sum(item["id"] not in self.config.ignored or item is entry for item in family) > 1:
+            badges.append("Var")
+        if entry.get("issues"):
+            badges.append("!")
         for index, badge in enumerate(badges):
-            color = appearance.theme.dark if badge == "4L" else (0.24, 0.18, 0.29, 1)
-            label = appearance.theme.label if badge == "4L" else (0.89, 0.77, 0.95, 1)
-            p.round_rect(x + 9, y + height - 27 - index * 20, 25, 18, 4, color)
+            color, label = {
+                "4L": (appearance.theme.dark, appearance.theme.label),
+                "Var": ((0.12, 0.29, 0.19, 1), (0.66, 0.95, 0.73, 1)),
+            }.get(badge, ((0.24, 0.18, 0.29, 1), (0.89, 0.77, 0.95, 1)))
+            p.round_rect(x + 9, y + height - 27 - index * 20, 30 if badge == "Var" else 25, 18, 4, color)
             p.text(x + 15, y + height - 22 - index * 20, badge, label, size=10)
         name = self.config.metadata.get(entry["id"], {}).get("name") or entry["name"]
         p.text(x + 10, y + 12, name, mix_color((0.80, 0.85, 0.86, 1), TEXT, level), width=width - 20)
@@ -538,7 +578,20 @@ class Browser:
         area = context.area
         if area is None or area.as_pointer() != self.area_id:
             return
-        width, height = context.region.width, context.region.height
+        scale = interface_scale(context.window, context.preferences)
+        if self.painter.scale != scale:
+            self.clear_hover()
+            if self.mouse != (-1, -1):
+                region = context.region
+                self.mouse = ((self.pointer[0] - region.x) / scale, (self.pointer[1] - region.y) / scale)
+            self.painter.scale = scale
+        # Shapes and hit boxes use the same logical coordinates.
+        with gpu.matrix.push_pop():
+            gpu.matrix.scale_uniform(scale)
+            self.paint_scaled(context)
+
+    def paint_scaled(self, context):
+        width, height = self.logical_size(context.region)
         self.builder_height = BUILDER_HEIGHT + (36 if width < 420 else 0)
         self.hits = []
         self.painter.begin_frame()
@@ -585,7 +638,7 @@ class Browser:
             self.paint_layer_drag()
         elif self.hover_preview and self.hovered_card() == self.hover_preview:
             self.paint_hover_preview(width, height)
-        if self.metadata_editor or self.name_editor:
+        if self.metadata_editor or self.name_editor or self.recipe_editor:
             self.hits.clear()
             gpu.state.blend_set("ALPHA")
             try:
@@ -594,8 +647,14 @@ class Browser:
                 gpu.state.blend_set("NONE")
             if self.name_editor:
                 self.draw_name_editor(width, height)
+            elif self.recipe_editor:
+                self.draw_recipe_editor(width, height)
             else:
                 self.draw_metadata_editor(width, height)
+
+    def logical_size(self, region):
+        scale = self.painter.scale
+        return int(region.width / scale), int(region.height / scale)
 
     def metadata_field(self, draft, key, x, y, width, placeholder=""):
         field = draft.fields[key]
@@ -603,8 +662,7 @@ class Browser:
         active = draft.focus == key
         self.hit(x, y, width, 32, ("meta_field", key))
         p.surface(x, y, width, 32, 6, BG, appearance.theme.accent if active else LINE)
-        blf.size(0, 13)
-        measure = lambda value: blf.dimensions(0, value)[0]
+        measure = lambda value: p.text_width(value, 13)
         start = 0
         if active:
             start = field.cursor
@@ -675,6 +733,228 @@ class Browser:
         self.button(left + inner - 155, y + 12, 68, tr("Cancel"), ("meta_cancel", None))
         self.button(left + inner - 79, y + 12, 79, tr("Save"), ("meta_save", None), primary=True)
 
+    def draw_recipe_editor(self, width, height):
+        draft = self.recipe_editor
+        panel_w, panel_h = min(1060, width - 24), height - 28
+        if panel_w < 240 or panel_h < 180:
+            return
+        x, y = (width - panel_w) // 2, 14
+        left, right, top = x + 17, x + panel_w - 17, y + panel_h
+        p = self.painter
+        p.surface(x, y, panel_w, panel_h, 12, PANEL, appearance.theme.border)
+        if draft.confirm_delete:
+            self.draw_recipe_delete(draft, left, right, top, y)
+            return
+        delete_width = (112 if panel_w >= 400 else 80) if draft.can_delete else 0
+        p.text(left, top - 30, tr("Edit recipe"), size=18, width=right - left - delete_width)
+        p.text(left, top - 50, draft.folder, MUTED, size=11, width=right - left)
+        if delete_width:
+            label = tr("Delete recipe") if panel_w >= 400 else tr("Delete")
+            self.button(right - delete_width, top - 41, delete_width, label,
+                        ("recipe_delete", None), height=28)
+        lower, upper = y + 72, top - 63
+        compact = panel_w < 540
+        heights = [max(154, 58 + 37 * len(card.channels) + (30 if card.kind == "4L-mat" else 0)) +
+                   (80 if compact else 0) for card in draft.variations]
+        draft.scroll_limit = max(0, sum(heights) + 10 * (len(heights) - 1) - (upper - lower))
+        if draft.initial_scroll:
+            draft.scroll = sum(heights[:draft.active]) + 10 * draft.active
+            draft.initial_scroll = False
+        draft.scroll = min(draft.scroll, draft.scroll_limit)
+        card_top = upper + draft.scroll
+        menu = None
+        for index, (card, card_height) in enumerate(zip(draft.variations, heights)):
+            bottom = card_top - card_height
+            if bottom < upper and card_top > lower:
+                menu = self.draw_recipe_variation(draft, card, index, left, right, card_top, bottom,
+                                                   lower, upper, compact) or menu
+            card_top = bottom - 10
+        if menu:
+            self.draw_recipe_kinds(*menu, lower, upper)
+        error = draft.error
+        if error:
+            p.text(left, y + 54, error, (1, 0.55, 0.49, 1), size=11, width=right - left)
+        narrow = panel_w < 390
+        add_y = max(y + 15, card_top - 25)
+        self.button(left, add_y, 42 if narrow else 155, "+" if narrow else tr("+ Add variation"), ("recipe_add", None))
+        self.button(right - 158, y + 15, 77, tr("Cancel"), ("recipe_cancel", None))
+        self.button(right - 75, y + 15, 75, tr("Save"), ("recipe_save", None), primary=True)
+
+    def draw_recipe_delete(self, draft, left, right, top, bottom):
+        p = self.painter
+        p.text(left, top - 35, tr("Delete recipe"), size=18, width=right - left)
+        name = draft.folder if draft.expected is not None else draft.material_recipe["name"]
+        p.text(left, top - 58, name, MUTED, size=12, width=right - left)
+        prompt = ("Delete all saved variants for this folder?" if draft.expected is not None
+                  else "Delete this saved material recipe?")
+        p.text(left, top - 86, tr(prompt), size=13, width=right - left)
+        if draft.error:
+            p.text(left, bottom + 56, draft.error, (1, 0.55, 0.49, 1), size=11, width=right - left)
+        self.button(right - 172, bottom + 15, 78, tr("Cancel"), ("recipe_keep", None))
+        self.button(right - 85, bottom + 15, 85, tr("Delete"), ("recipe_confirm_delete", None), primary=True)
+
+    def draw_recipe_variation(self, draft, card, index, left, right, top, bottom, lower, upper, compact):
+        p = self.painter
+        visible_bottom, visible_top = max(lower, bottom), min(upper, top)
+        p.surface(left, visible_bottom, right - left, visible_top - visible_bottom, 8, CARD, LINE)
+        control_x = left + 12
+        control_right = right - (12 if compact else 164)
+        menu = None
+        if lower <= top - 42 and top <= upper:
+            p.text(control_x, top - 25, tr("Variant {number}", number=index + 1), size=15, width=120)
+            menu_x = max(control_x + 96, control_right - 148)
+            self.button(menu_x, top - 38, control_right - menu_x, tr("Standard" if card.kind == "Standart" else card.kind), ("recipe_kind", index),
+                        height=28, icon="chevron")
+            if draft.menu == index:
+                menu = (index, menu_x, control_right, top - 38)
+        preview_space = 75 if compact else 128
+        preview_y = top - (129 if compact else 145)
+        if preview_y >= lower and preview_y + preview_space <= upper:
+            self.draw_recipe_sphere(draft, card, (right - preview_space - 15, preview_y, preview_space))
+        row_top = top - 50 - (80 if compact else 0)
+        if card.kind == "4L-mat":
+            if lower <= row_top - 24 and row_top <= upper:
+                p.text(control_x, row_top - 15, tr("Layer"), MUTED, size=11, width=52)
+                for slot in range(layers.LIMIT):
+                    self.button(control_x + 55 + 33 * slot, row_top - 24, 29, str(slot + 1),
+                                ("recipe_slot", (index, slot)), active=card.slot == slot, height=24)
+            row_top -= 30
+        label_w = min(120, max(62, (control_right - control_x) // 5))
+        for offset, channel in enumerate(card.channels):
+            line = row_top - 32 - offset * 37
+            if line < lower or line + 32 > upper:
+                continue
+            p.text(control_x, line + 10, tr(channel), size=11, width=label_w - 4)
+            field_x = control_x + label_w
+            value = card.fields[channel]
+            clear_width = 33 if value else 0
+            browse_width = control_right - field_x - clear_width
+            action = ("recipe_browse", (index, channel))
+            hover = self.hit(field_x, line, browse_width, 32, action)
+            p.surface(field_x, line, browse_width, 32, 7, HOVER if hover else BG, LINE)
+            p.icon("folder", field_x + 14, line + 16, appearance.theme.label if hover else MUTED)
+            label = value or tr("Choose texture…")
+            if value and browse_width < 330:
+                label = Path(value).name
+            p.text(field_x + 29, line + 10, label, TEXT if value else MUTED, width=browse_width - 37)
+            if value:
+                self.button(control_right - 29, line, 29, "", ("recipe_clear", (index, channel)), icon="close")
+        return menu
+
+    def draw_recipe_kinds(self, index, left, right, anchor, lower, upper):
+        kinds = ("Standart", "Decal", "4L-mat")
+        y = min(upper - 92, max(lower, anchor - 92))
+        self.painter.surface(left, y, right - left, 91, 7, PANEL, appearance.theme.border)
+        for row, kind in enumerate(kinds):
+            self.button(left + 3, y + 62 - row * 28, right - left - 6, tr("Standard" if kind == "Standart" else kind),
+                        ("recipe_choose_kind", (index, kind)), height=25)
+
+    def draw_recipe_sphere(self, draft, card, bounds):
+        x, y, edge = bounds
+        self.painter.surface(x, y, edge, edge, 7, MATTE)
+        paths = {}
+        for channel in card.channels:
+            if path := draft.preview_path(self.config.root, card.fields[channel]):
+                paths[channel] = path
+        exr = {path for path in paths.values() if Path(path).suffix.casefold() == ".exr"}
+        for path in exr - draft.preview_exr:
+            self.config.preview(path)
+        draft.preview_exr.update(exr)
+        self.config.preview_strip([path for path in paths.values() if path not in exr])
+        textures = {}
+        for channel, path in paths.items():
+            cached = self.config.map_previews.get(path) or self.config.map_thumbnails.get(path, {})
+            if texture := self.painter.image_texture(cached.get("path")):
+                textures[channel] = texture
+        if not self.live_error:
+            try:
+                self.live.draw((x + edge / 2, y + edge / 2), (edge * 0.46, edge * 0.46), textures, (0.0, 0.0),
+                               1.0, False, card.kind == "Decal")
+            except (RuntimeError, ValueError) as error:
+                self.live_error = str(error)
+
+    def recipe_event(self, context, event):
+        draft = self.recipe_editor
+        kind = event.type
+        if draft.confirm_delete:
+            action, _ = self.action_at(self.mouse) or (None, None)
+            if kind == "ESC" or (kind == "LEFTMOUSE" and action == "recipe_keep"):
+                draft.confirm_delete = False
+                draft.error = ""
+            elif kind == "LEFTMOUSE" and action == "recipe_confirm_delete":
+                self.delete_recipe_draft()
+            return
+        if kind == "ESC":
+            if draft.menu is not None:
+                draft.menu = None
+            else:
+                self.recipe_editor = None
+        elif kind in {"WHEELUPMOUSE", "WHEELDOWNMOUSE"}:
+            direction = 1 if kind == "WHEELDOWNMOUSE" else -1
+            draft.scroll = min(draft.scroll_limit, max(0, draft.scroll + direction * 87))
+            draft.menu = None
+        elif kind == "LEFTMOUSE":
+            action, value = self.action_at(self.mouse) or (None, None)
+            if action == "recipe_kind":
+                draft.active = value
+                draft.menu = None if draft.menu == value else value
+                return
+            draft.menu = None
+            if action == "recipe_cancel":
+                self.recipe_editor = None
+            elif action == "recipe_add":
+                draft.add()
+            elif action == "recipe_delete" and draft.can_delete:
+                draft.confirm_delete = True
+                draft.error = ""
+            elif action == "recipe_slot":
+                index, slot = value
+                draft.active = index
+                draft.variations[index].slot = slot
+            elif action == "recipe_choose_kind":
+                index, shader = value
+                draft.active = index
+                draft.variations[index].kind = shader
+            elif action == "recipe_browse":
+                draft.browse(self, *value)
+            elif action == "recipe_clear":
+                index, channel = value
+                draft.active = index
+                draft.variations[index].fields[channel] = ""
+                draft.error = ""
+            elif action == "recipe_save":
+                self.save_recipe_draft()
+        elif kind in {"RET", "NUMPAD_ENTER"} and event.ctrl:
+            self.save_recipe_draft()
+
+    def delete_recipe_draft(self):
+        draft = self.recipe_editor
+        try:
+            self.config.delete_saved_recipe(draft.folder, draft.expected, draft.material_recipe)
+        except (OSError, TypeError, ValueError) as error:
+            draft.error = tr(str(error))
+            return
+        removed = draft.expected["variants"] if draft.expected is not None else (draft.material_recipe,)
+        for variant in removed:
+            self.config.gallery_covers.pop(variant["id"], None)
+        self.detail = self.map = None
+        self.config.status = tr("Recipe deleted. Updating the catalog…")
+        self.recipe_editor = None
+
+    def save_recipe_draft(self):
+        draft = self.recipe_editor
+        try:
+            payload = draft.payload()
+            self.config.save_folder_recipe(payload, draft.expected, draft.original)
+        except (OSError, TypeError, ValueError) as error:
+            draft.error = tr(str(error))
+            return
+        for variant in payload["variants"]:
+            self.config.gallery_covers.pop(variant["id"], None)
+        self.map = None
+        self.config.status = tr("Shared recipe saved. Updating the catalog…")
+        self.recipe_editor = None
+
     def draw_name_editor(self, width, height):
         draft = self.name_editor
         panel_w, panel_h = min(430, width - 24), 160
@@ -694,10 +974,9 @@ class Browser:
     def focus_field(self, draft, key, extend=False):
         field = draft.fields[key]
         x, offset, visible = draft.field_views[key]
-        blf.size(0, 13)
         target = self.mouse[0] - x
         position = min(range(len(visible) + 1),
-                       key=lambda index: abs(blf.dimensions(0, visible[:index])[0] - target))
+                       key=lambda index: abs(self.painter.text_width(visible[:index], 13) - target))
         field.select(offset + position, extend and draft.focus == key)
         draft.focus = key
 
@@ -715,7 +994,7 @@ class Browser:
             else:
                 self.config.save_preset(name, draft.refs, draft.collection)
                 self.layer_name = name
-                title = dict(self.collection_labels(include_ignore=False))[draft.collection]
+                title = dict(self.collection_labels(include_ignore=False)).get(draft.collection, tr("Shared recipes"))
                 self.collection_picker = None
                 self.scroll = 0
                 self.config.status = tr("Added to {title}: {name}", title=title, name=name)
@@ -746,11 +1025,10 @@ class Browser:
         if not draft.tags:
             p.text(x + 8, y + height - 18, tr("No tags yet"), MUTED, size=11)
             return
-        blf.size(0, 11)
         rows = [[]]
         offset = 0
         for tag in draft.tags:
-            chip_w = min(width - 24, blf.dimensions(0, tag)[0] + (20 if tag in draft.locked else 35))
+            chip_w = min(width - 24, p.text_width(tag, 11) + (20 if tag in draft.locked else 35))
             if rows[-1] and offset + chip_w > width - 20:
                 rows.append([])
                 offset = 0
@@ -798,6 +1076,11 @@ class Browser:
         if self.name_editor:
             if inside or event.type == "ESC":
                 self.name_event(context, event)
+                return True
+            return False
+        if self.recipe_editor:
+            if inside or event.type == "ESC":
+                self.recipe_event(context, event)
                 return True
             return False
         if event.type == "ESC":
@@ -860,7 +1143,10 @@ class Browser:
         entry = self.config.entries.get(source)
         if not entry or group not in entry["groups"]:
             return tr("Missing layer"), None
-        texture = entry["groups"][group]["maps"]["Diffuse"][0]
+        diffuse = entry["groups"][group]["maps"].get("Diffuse", ())
+        if not diffuse:
+            return tr("Missing layer"), None
+        texture = diffuse[0]
         preview = self.config.map_previews.get(texture, {}).get("path")
         label = entry["groups"][group]["name"] if entry["kind"] == "4L-mat" else (
             self.config.metadata.get(source, {}).get("name") or entry["name"])
@@ -869,6 +1155,8 @@ class Browser:
     def add_to_builder(self, key, slot=None):
         entry = self.config.entries[key]
         refs = layers.references(entry, self.config.metadata.get(key, {}))
+        if not refs or entry.get("recipe") and entry.get("blocking") or entry.get("review_only"):
+            raise ValueError(tr("Resolve the unconfirmed texture maps in Edit recipe before applying."))
         if entry["kind"] == "4L-mat":
             if slot is not None and self.layer_refs:
                 raise ValueError(tr("Use Load layers into 4L palette to replace the current mix."))
@@ -877,7 +1165,8 @@ class Browser:
             for source, group in refs:
                 component = self.config.entries.get(source)
                 if component and component["kind"] == "4L-mat" and group in component["groups"]:
-                    self.config.preview(component["groups"][group]["maps"]["Diffuse"][0])
+                    if diffuse := component["groups"][group]["maps"].get("Diffuse"):
+                        self.config.preview(diffuse[0])
         elif len(self.layer_refs) < layers.LIMIT:
             self.layer_refs.insert(len(self.layer_refs) if slot is None else slot, refs[0])
         else:
@@ -913,7 +1202,7 @@ class Browser:
                         height=29, primary=action == "apply")
 
     def collection_labels(self, include_ignore=True):
-        return [(key, tr(name) if key in {state.FAVORITES, state.IGNORE_LIST} else name)
+        return [(key, tr(name) if key in {state.FAVORITES, state.IGNORE_LIST, state.REVIEW_LIST} else name)
                 for key, name in self.config.collection_options(include_ignore)]
 
     def draw_collection_picker(self, width, height):
@@ -923,6 +1212,8 @@ class Browser:
         if (not palette and not entry) or height < 120:
             return
         choices = self.collection_labels(include_ignore=False)
+        if palette:
+            choices = [(state.SHARED_RECIPE, tr("Save shared recipe")), *choices]
         visible = min(len(choices), max(1, (height - 128) // 33), 10)
         self.collection_scroll = min(self.collection_scroll, len(choices) - visible)
         menu_w, menu_h = min(296, width - 24), 79 + 33 * visible
@@ -995,7 +1286,8 @@ class Browser:
                      if action[0] == "layer_slot" and lx <= x < lx + lw and ly <= y < ly + lh), None)
 
     def layer_drag_bounds(self):
-        return self.pointer[0] - 38, self.pointer[1] - 42, 76, 79
+        scale = self.painter.scale
+        return self.pointer[0] - 38 * scale, self.pointer[1] - 42 * scale, 76 * scale, 79 * scale
 
     def paint_hover_preview(self, width, height):
         margin, padding, gap = 12, 8, 18
@@ -1129,14 +1421,25 @@ class Browser:
         self.button(right - apply_width, toolbar, apply_width, tr("Apply"), ("apply", key), primary=True)
         self.button(right - apply_width - 80, toolbar, 73, tr("Edit tags"), ("edit", key))
         self.folder_button(right - apply_width - 120, toolbar, 32, key)
+        self.button(right - 126, toolbar - 106, 126, tr("Edit recipe"), ("edit_recipe", key), height=27)
+        variants = self.config.variants.get(entry.get("family"), ())
+        variants = [item for item in variants if item["id"] not in self.config.ignored or item is entry]
+        if len(variants) > 1:
+            index = next(i for i, item in enumerate(variants) if item["id"] == key)
+            next_variant = variants[(index + 1) % len(variants)]["id"]
+            self.button(right - 126, toolbar - 73, 126, tr("Variant {index}/{total}", index=index + 1, total=len(variants)),
+                        ("details", next_variant), height=26, icon="chevron")
 
         title = data.get("name") or entry["name"]
         p.text(17, toolbar - 32, title, size=25, width=width - 34)
         p.text(18, toolbar - 54, f'{tr(entry["kind"])}   ·   {tr("Buildings") if entry["category"] == DEFAULT_CATEGORY else entry["category"]}   ·   {entry.get("size") or "—"}',
                appearance.theme.label, size=12, width=width - 36)
         p.text(18, toolbar - 74, tr("Tags") + "  " + (", ".join(data.get("tags", [])) or "—"),
-               MUTED, size=11, width=width - 36)
-        self.draw_author(entry, right, toolbar - 101)
+               MUTED, size=11, width=width - (155 if len(variants) > 1 else 36))
+        if entry.get("issues"):
+            p.text(18, toolbar - 95, tr(entry["issues"][0]), appearance.theme.label, size=11, width=right - 153)
+        else:
+            self.draw_author(entry, right - 135, toolbar - 101)
 
         floor = self.content_bottom + 9
         top = toolbar - 111
@@ -1150,15 +1453,24 @@ class Browser:
         selection = self.map
         cover = self.config.cover(entry)
         preview = self.config.map_previews.get(selection, {})
-        path = ((self.config.gallery_covers.get(key) or cover) if selection is None
-                else preview.get("path"))
+        thumbnail = self.config.live_maps.get(selection) or self.config.map_thumbnails.get(selection, {})
+        bounds = (21, frame_y + 5, width - 42, frame_h - 10)
         if selection == "@live":
-            self.draw_live(entry, (21, frame_y + 5, width - 42, frame_h - 10))
-        elif path and frame_h > 15:
-            p.image(path, 21, frame_y + 5, width - 42, frame_h - 10)
-        elif frame_h > 28:
-            message = preview.get("error") or (tr("Loading texture…") if selection else tr("No cover available"))
-            p.text(27, frame_y + frame_h / 2, message, MUTED, width=width - 54)
+            self.draw_live(entry, bounds)
+        elif selection is None:
+            path = self.config.gallery_covers.get(key) or cover
+            if not p.image(path, *bounds):
+                p.text(27, frame_y + frame_h / 2, tr("No cover available"), MUTED, width=width - 54)
+        else:
+            path = preview.get("path") or thumbnail.get("path")
+            if (texture := p.image_texture(path)) is not None and frame_h > 15:
+                p.image(path, *bounds, zoom=self.map_zoom, offset=self.map_offset)
+                self.hit(*bounds, ("texture_zoom", (bounds, texture[1])))
+                if self.map_zoom > 1:
+                    self.button(27, frame_y + frame_h - 34, 90, tr("Fit"), ("map_fit", None), height=24)
+            elif frame_h > 28:
+                p.text(27, frame_y + frame_h / 2, preview.get("error") or tr("Loading texture…"),
+                       MUTED, width=width - 54)
 
         groups = entry["groups"].values()
         maps = [(f'{group["name"]} · {tr(channel)}' if entry["kind"] == "4L-mat" else tr(channel), relative)
@@ -1167,7 +1479,7 @@ class Browser:
         label = {None: tr("Cover"), "@live": tr("Interactive 3D")}.get(selection)
         if label is None:
             channel = next((name for name, path in maps if path == selection), tr("Texture"))
-            label = f'{channel}  ·  {Path(selection).name}  ·  {preview.get("size") or "—"}'
+            label = f'{channel}  ·  {Path(selection).name}  ·  {preview.get("size") or thumbnail.get("size") or "—"}'
         p.text(18, frame_y - 19, label, MUTED, size=11, width=width - 36)
         tiles = [("3D", "@live", ("live", key), None), (tr("Cover"), None, ("cover", None), cover)]
         for name, relative in maps:
@@ -1222,9 +1534,40 @@ class Browser:
 
     def load_live(self, entry):
         group, _ = self.live_group(entry)
-        for channel in reversed(CHANNELS):
-            if paths := group["maps"].get(channel):
-                self.config.preview(paths[0])
+        selected = [group["maps"][channel][0] for channel in CHANNELS if group["maps"].get(channel)
+                    and (channel != "Alpha" or catalog.uses_opacity_map(group))]
+        images = []
+        for path in selected:
+            if Path(path).suffix.casefold() == ".exr":
+                self.config.preview(path)
+            else:
+                images.append(path)
+        self.config.preview_strip(images, live=True)
+
+    def reset_map_view(self):
+        self.map_zoom = 1.0
+        self.map_offset = (0.0, 0.0)
+        self.map_drag = None
+
+    def set_map_offset(self, bounds, size, offset):
+        frame = bounds[2:]
+        fit = min(length / pixels for length, pixels in zip(frame, size))
+        limits = (max(0.0, (pixels * fit * self.map_zoom - length) / 2)
+                  for pixels, length in zip(size, frame))
+        self.map_offset = tuple(max(-limit, min(limit, value)) for value, limit in zip(offset, limits))
+
+    def zoom_map(self, bounds, size, direction):
+        x, y, width, height = bounds
+        old = self.map_zoom
+        factor = 1.18
+        self.map_zoom = max(1.0, min(12.0, old * (factor if direction < 0 else 1 / factor)))
+        scale = self.map_zoom / old
+        if self.map_zoom == 1:
+            self.reset_map_view()
+            return
+        pointer = (self.mouse[0] - x - width / 2, self.mouse[1] - y - height / 2)
+        self.set_map_offset(bounds, size, ((offset - anchor) * scale + anchor
+                                          for offset, anchor in zip(self.map_offset, pointer)))
 
     def reset_live(self):
         self.live_angles = (0.0, 0.0)
@@ -1242,14 +1585,16 @@ class Browser:
             if channel == "Alpha" and not catalog.uses_opacity_map(group):
                 continue
             if paths := group["maps"].get(channel):
-                preview = self.config.map_previews.get(paths[0], {})
-                if texture := self.painter.image_texture(preview.get("path")):
+                relative = paths[0]
+                preview = self.config.map_previews.get(relative, {})
+                small = self.config.live_maps.get(relative) or self.config.map_thumbnails.get(relative, {})
+                if texture := self.painter.image_texture(preview.get("path") or small.get("path")):
                     textures[channel] = texture
                 if channel == "Diffuse":
                     failed = preview.get("error", "")
         if not self.live_error:
             try:
-                self.live.draw((x + width / 2, y + height / 2), min(width, height) / 2, textures,
+                self.live.draw((x + width / 2, y + height / 2), (width / 2, height / 2), textures,
                                self.live_angles, self.live_zoom, self.live_plane,
                                entry["kind"] == "Decal" or catalog.has_alpha(group))
             except (RuntimeError, ValueError) as error:
@@ -1302,19 +1647,67 @@ class Browser:
             obj = layer.objects.active
             self.apply(context, key, obj if obj and obj.select_get(view_layer=layer) else None)
 
-    def drop_target(self, context, pointer):
+    def owner_drop_location(self, pointer):
         target = self.target_window()
-        x, y = pointer
-        if target != self.window:
-            x += self.window.x - target.x
-            y += self.window.y - target.y
-        with context.temp_override(window=target):
+        return target, pointer[0] + self.window.x - target.x, pointer[1] + self.window.y - target.y
+
+    def mesh_at_drop(self, context, location):
+        if location is None:
+            return None
+        window, x, y = location
+        with context.temp_override(window=window):
             return drop_mesh(context, x, y, self.area_id)
 
     def apply_drop(self, context, key, x, y):
-        obj = self.drop_target(context, (x, y))
-        with context.temp_override(window=self.target_window()):
+        self.apply_at_drop(context, key, self.owner_drop_location((x, y)))
+
+    def apply_at_drop(self, context, key, location):
+        obj = self.mesh_at_drop(context, location)
+        window = location[0] if location else self.window
+        with context.temp_override(window=window):
             self.apply(context, key, obj)
+
+    def finish_card_drag(self, context, area, inside, location):
+        key = self.drag.key
+        try:
+            if key in self.config.entries:
+                if not inside:
+                    self.apply_at_drop(context, key, location)
+                elif self.builder_open and (slot := self.layer_slot_at(*self.mouse)) is not None:
+                    self.add_to_builder(key, slot)
+        except (OSError, ValueError, RuntimeError, KeyError) as error:
+            self.config.status = str(error)
+        finally:
+            self.clear_drag()
+            area.tag_redraw()
+
+    def track_native_drag(self, area, now):
+        # Blender can stop delivering mouse events when the cursor enters another window.
+        api = get_api()
+        sample = api.drag_sample(self.window, self.native_drag)
+        region = region_for(area)
+        if sample is None or region is None or api.key_state(0x1B) & 0x8000:  # VK_ESCAPE
+            self.clear_drag()
+            area.tag_redraw()
+            return
+        desktop, pointer, held = sample
+        moved = pointer != self.pointer
+        self.pointer = pointer
+        px, py = pointer[0] - region.x, pointer[1] - region.y
+        self.mouse = px / self.painter.scale, py / self.painter.scale
+        previous_location = self.native_location
+        self.native_location = api.drop_location(self.manager.windows, desktop)
+        inside = (self.native_location is not None and self.native_location[0] == self.window
+                  and 0 <= px < region.width and 0 <= py < region.height)
+        if not held:
+            self.finish_card_drag(bpy.context, area, inside, self.native_location)
+        elif inside:
+            self.drop_probe_pending = False
+            self.set_drop_hover(False, now)
+            if moved and self.builder_open:
+                area.tag_redraw()
+        elif moved or self.native_location != previous_location or self.drop_probe_at == 0.0:
+            self.drop_probe_pending = True
 
     def initial_category(self):
         return DEFAULT_CATEGORY if (not self.config.entries or any(
@@ -1328,7 +1721,7 @@ class Browser:
                 return
             key, _ = self.collection_picker
             if name == "collection_member" and key == layers.DRAFT_ID:
-                title = dict(self.collection_labels(include_ignore=False))[value]
+                title = dict(self.collection_labels(include_ignore=False)).get(value, tr("Shared recipes"))
                 self.name_editor = NameEditor(tr("Add 4L preset to {title}", title=title), tr("Add"), name=self.draft_name(),
                                               collection=value, refs=tuple(self.layer_refs))
                 self.name_editor.fields["name"].anchor = 0
@@ -1375,16 +1768,20 @@ class Browser:
             open_svn_folder(self.config.root, self.config.entries[value])
         elif name in {"card", "details"}:
             self.detail, self.map, self.detail_scroll = value, None, 0
-            entry = self.config.entries[value]
-            self.config.gallery_cover(entry)
+            self.reset_map_view()
             self.detail_opened_at = monotonic()
         elif name == "back":
             self.detail, self.map = None, None
         elif name == "cover":
             self.map = None
+            self.config.gallery_cover(self.config.entries[self.detail])
         elif name == "map":
+            if self.map != value:
+                self.reset_map_view()
             self.map = value
             self.config.preview(value)
+        elif name == "map_fit":
+            self.reset_map_view()
         elif name == "strip_scroll":
             self.detail_scroll = min(self.detail_limit, max(0, self.detail_scroll + value))
         elif name == "live":
@@ -1404,6 +1801,10 @@ class Browser:
             self.load_live(entry)
         elif name == "apply":
             self.apply_selected(context, value)
+        elif name == "edit_recipe":
+            self.recipe_editor = FolderRecipeEditor(self.config, self.config.entries[value])
+            self.live_error = ""
+            self.clear_hover()
         elif name in {"edit", "add_tag"}:
             self.metadata_editor = MetadataEditor(self.config, value, tags_only=name == "add_tag")
             self.clear_hover()
@@ -1439,12 +1840,14 @@ class Browser:
         region = region_for(area)
         if region is None:
             return {"PASS_THROUGH"}
-        previous_mouse = self.mouse
+        previous_pointer, previous_mouse = self.pointer, self.mouse
         self.pointer = event.mouse_x, event.mouse_y
-        self.mouse = self.pointer[0] - region.x, self.pointer[1] - region.y
+        scale = self.painter.scale
+        self.mouse = (self.pointer[0] - region.x) / scale, (self.pointer[1] - region.y) / scale
         x, y = self.mouse
-        inside = 0 <= x < region.width and 0 <= y < region.height
-        if self.metadata_editor or self.name_editor:
+        width, height = self.logical_size(region)
+        inside = 0 <= x < width and 0 <= y < height
+        if self.metadata_editor or self.name_editor or self.recipe_editor:
             if self.metadata_event(context, event, inside, previous_mouse):
                 area.tag_redraw()
             return {"RUNNING_MODAL"} if inside else {"PASS_THROUGH"}
@@ -1452,6 +1855,17 @@ class Browser:
             if event.value == "PRESS":
                 self.request_undo(event.shift)
             return {"RUNNING_MODAL"}
+        if self.map_drag is not None:
+            if event.type in {"MOUSEMOVE", "INBETWEEN_MOUSEMOVE"}:
+                dx, dy = x - previous_mouse[0], y - previous_mouse[1]
+                self.set_map_offset(*self.map_drag, (self.map_offset[0] + dx, self.map_offset[1] + dy))
+                area.tag_redraw()
+                return {"RUNNING_MODAL"}
+            if event.type == "WINDOW_DEACTIVATE":
+                self.map_drag = None
+            elif event.type == "ESC" or (event.type == "LEFTMOUSE" and event.value == "RELEASE"):
+                self.map_drag = None
+                return {"RUNNING_MODAL"}
         if self.live_drag:
             if event.type in {"MOUSEMOVE", "INBETWEEN_MOUSEMOVE"}:
                 yaw, pitch = self.live_angles
@@ -1466,8 +1880,13 @@ class Browser:
                 and event.value == "PRESS" and self.action_at(self.mouse) == ("orbit", None)):
             self.live_drag = event.type
             return {"RUNNING_MODAL"}
+        if self.drag and self.native_drag and (
+                event.type in {"MOUSEMOVE", "INBETWEEN_MOUSEMOVE"} or
+                (event.type == "LEFTMOUSE" and event.value == "RELEASE")):
+            self.pointer, self.mouse = previous_pointer, previous_mouse
+            return {"RUNNING_MODAL"}
         if event.type in {"MOUSEMOVE", "INBETWEEN_MOUSEMOVE"}:
-            self.set_cursor(3 <= x < region.width - 3 and 3 <= y < region.height - 3)
+            self.set_cursor(3 <= x < width - 3 and 3 <= y < height - 3)
             if self.layer_press:
                 index, start = self.layer_press
                 if self.layer_drag is None and math.dist(start, self.mouse) > 5:
@@ -1485,13 +1904,17 @@ class Browser:
                 hover_hidden = self.clear_hover()
                 if inside and self.hovered_card():
                     self.hover_deadline = monotonic() + HOVER_PREVIEW_DELAY
-            if self.pressed and not self.drag and math.dist((self.pressed.x, self.pressed.y), self.pointer) > 9:
+            if self.pressed and not self.drag and math.dist((self.pressed.x, self.pressed.y), self.pointer) > 9 * scale:
                 self.drag = self.pressed
                 self.drag_frame = 0.0
                 self.grab_started = monotonic()
                 self.focus_card(None, self.grab_started)
                 self.animate(GRAB_TIME, self.grab_started)
-                entry = self.config.entries[self.drag.key]
+                entry = self.config.entries.get(self.drag.key)
+                if entry is None:
+                    self.clear_drag()
+                    area.tag_redraw()
+                    return {"RUNNING_MODAL"}
                 title = self.config.metadata.get(self.drag.key, {}).get("name") or entry["name"]
                 self.start_drag_overlay(self.drag_bounds(), title, self.config.cover(entry))
                 area.tag_redraw()
@@ -1525,7 +1948,7 @@ class Browser:
         if event.type == "WINDOW_DEACTIVATE":
             self.set_cursor(False)
             self.focus_card(None, monotonic())
-            if self.drag or self.layer_drag is not None:
+            if not (self.drag and self.native_drag) and (self.pressed or self.layer_press):
                 self.clear_drag()
                 area.tag_redraw()
             if self.clear_hover():
@@ -1547,25 +1970,21 @@ class Browser:
                 slot = self.layer_slot_at(x, y)
                 if slot is not None:
                     self.layer_refs.insert(slot, self.layer_refs.pop(self.layer_drag))
-                elif self.content_bottom <= y < region.height - 154:
+                elif self.content_bottom <= y < height - 154:
                     self.remove_layer(self.layer_drag)
                     self.config.status = tr("Layer removed")
             self.clear_drag()
             area.tag_redraw()
             return {"RUNNING_MODAL"}
         if event.type == "LEFTMOUSE" and event.value == "RELEASE" and self.pressed:
-            key = self.pressed.key
-            try:
-                if self.drag and not inside:
-                    self.apply_drop(context, key, event.mouse_x, event.mouse_y)
-                elif self.drag and self.builder_open and (slot := self.layer_slot_at(x, y)) is not None:
-                    self.add_to_builder(key, slot)
-                elif not self.drag and inside:
+            if self.drag:
+                self.finish_card_drag(context, area, inside, self.owner_drop_location(self.pointer))
+            else:
+                key = self.pressed.key
+                if inside and key in self.config.entries:
                     self.click(context, ("card", key))
-            except (OSError, ValueError, RuntimeError) as error:
-                self.config.status = str(error)
-            self.clear_drag()
-            area.tag_redraw()
+                self.clear_drag()
+                area.tag_redraw()
             return {"RUNNING_MODAL"}
         if not inside:
             return {"PASS_THROUGH"}
@@ -1596,8 +2015,11 @@ class Browser:
                 elif self.menu:
                     self.menu_scroll = max(0, self.menu_scroll + direction * 3)
                 elif self.detail:
-                    if self.map == "@live" and self.action_at(self.mouse) == ("orbit", None):
+                    action, target = self.action_at(self.mouse) or (None, None)
+                    if self.map == "@live" and action == "orbit":
                         self.live_zoom = max(0.55, min(2.7, self.live_zoom * (1.12 if direction < 0 else 1 / 1.12)))
+                    elif action == "texture_zoom":
+                        self.zoom_map(*target, direction)
                     else:
                         self.detail_scroll = max(0, min(self.detail_limit, self.detail_scroll + direction))
                 else:
@@ -1620,11 +2042,19 @@ class Browser:
                 try:
                     if action and action[0] == "card" and not (self.menu or self.card_menu or self.collection_picker):
                         cx, cy, width, height, _ = next(hit for hit in self.hits if hit[-1] == action)
-                        self.pressed = Grab(action[1], *self.pointer, x - cx, y - cy, width, height)
+                        self.pressed = Grab(action[1], *self.pointer, (x - cx) * scale, (y - cy) * scale,
+                                            width * scale, height * scale)
+                        api = get_api()
+                        source = api.foreground()
+                        if api.belongs_to_blender(source) and api.primary_down():
+                            self.native_drag = source
                         self.typing = False
                     elif action and action[0] == "layer_slot" and not (self.card_menu or self.collection_picker):
                         if action[1] < len(self.layer_refs):
                             self.layer_press = (action[1], self.mouse)
+                    elif (action and action[0] == "texture_zoom" and self.map_zoom > 1
+                          and not (self.menu or self.card_menu or self.collection_picker)):
+                        self.map_drag = action[1]
                     elif action:
                         self.click(context, action)
                     else:
@@ -1646,6 +2076,14 @@ class Browser:
                 elif event.unicode and event.unicode.isprintable() and not event.ctrl:
                     self.search += event.unicode
                 self.scroll = 0
+            elif event.type == "F" and not (event.ctrl or event.alt or event.shift or event.oskey or event.is_repeat):
+                key = self.catalog_card_under_pointer(include_buttons=True)
+                if key is not None:
+                    try:
+                        self.add_to_builder(key, slot=len(self.layer_refs))
+                    except (OSError, ValueError, RuntimeError, KeyError) as error:
+                        self.config.status = str(error)
+                    self.clear_hover()
         area.tag_redraw()
         return {"RUNNING_MODAL"}
 

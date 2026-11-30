@@ -4,15 +4,19 @@ import re
 import uuid
 
 if __package__:
+    from . import recipes
     from .catalog import read_json, write_json
 else:
+    import recipes
     from catalog import read_json, write_json
 
 
 FOLDER_NAME = "Material Core"
 FAVORITES = "@favorites"
 IGNORE_LIST = "@ignore"
-RESERVED_NAMES = {"all collections", "favorites", "ignore list"}
+REVIEW_LIST = "@review"
+SHARED_RECIPE = "@recipe"
+RESERVED_NAMES = {"all collections", "favorites", "ignore list", "needs review"}
 EMPTY_TAGS = {"schema": 1, "tags": [], "materials": {}}
 EMPTY_MEMBERS = {"schema": 1, "materials": []}
 
@@ -40,14 +44,80 @@ class SharedCatalog:
         self.tags_file = directory / "tags.json"
         self.ignore_file = directory / "ignore-list.json"
         self.collections_dir = directory / "collections"
+        self.recipes_dir = directory / "recipes"
         self.legacy_tags = legacy_directory / "metadata.json"
 
     def collection_paths(self):
         return sorted(path for path in self.collections_dir.glob("*.json") if path.is_file())
 
+    def recipe_paths(self):
+        return sorted(self.recipes_dir.glob("*.json"))
+
+    def folder_recipe_path(self, folder):
+        return self.recipes_dir / ("folder-" + recipes.filename(folder.casefold()))
+
+    def read_folder_recipe(self, folder):
+        path = self.folder_recipe_path(folder)
+        return recipes.validate_folder(document(path, None)) if path.is_file() else None
+
+    def save_folder_recipe(self, recipe, expected):
+        recipes.validate_folder(recipe)
+        folder = recipe["folder"]
+        if self.read_folder_recipe(folder) != expected:
+            raise ValueError("The shared recipe changed. Reopen it before saving.")
+        write_json(self.folder_recipe_path(folder), recipe)
+
+    def delete_folder_recipe(self, folder, expected):
+        if expected is None or self.read_folder_recipe(folder) != expected:
+            raise ValueError("The shared recipe changed. Reopen it before deleting.")
+        self.folder_recipe_path(folder).unlink()
+
+    def delete_recipe(self, expected):
+        identifier = expected["id"]
+        current, _ = self.read_recipes()
+        if current.get(identifier) == expected:
+            for path in self.recipe_paths():
+                if read_json(path, None) == expected:
+                    path.unlink()
+                    return
+        raise ValueError("The shared recipe changed. Reopen it before deleting.")
+
+    def read_recipes(self):
+        legacy, folders, errors, duplicates = {}, {}, [], set()
+        for path in self.recipe_paths():
+            try:
+                saved = document(path, None)
+                if "variants" in saved:
+                    folder = recipes.validate_folder(saved)["folder"]
+                    if path != self.folder_recipe_path(folder):
+                        raise ValueError("Invalid folder recipe filename.")
+                    if any(item["id"] in folders for item in saved["variants"]):
+                        raise ValueError("Duplicate material recipe ID.")
+                    folders.update((item["id"], {**item, "folder_variant": number})
+                                   for number, item in enumerate(saved["variants"], 1))
+                    continue
+                recipe = recipes.validate(saved)
+                identifier = recipe["id"]
+                if identifier in legacy or identifier in duplicates:
+                    legacy.pop(identifier, None)
+                    duplicates.add(identifier)
+                    raise ValueError("Duplicate material recipe ID.")
+                legacy[identifier] = recipe
+            except (OSError, TypeError, ValueError, KeyError) as error:
+                errors.append(f"{path.name}: {error}")
+        return {**legacy, **folders}, errors
+
+    def save_recipe(self, recipe, expected=None):
+        recipes.validate(recipe)
+        path = self.recipes_dir / recipes.filename(recipe["id"])
+        current = document(path, None) if path.exists() else None
+        if current != expected:
+            raise ValueError("The shared recipe changed. Reopen it before saving.")
+        write_json(path, recipe)
+
     def watched_paths(self):
         fallback = () if self.tags_file.is_file() else (self.legacy_tags,)
-        return (self.tags_file, self.ignore_file, *fallback, *self.collection_paths())
+        return (self.tags_file, self.ignore_file, *fallback, *self.collection_paths(), *self.recipe_paths())
 
     def read_tags(self):
         source = self.tags_file if self.tags_file.is_file() else self.legacy_tags
@@ -131,7 +201,8 @@ class SharedCatalog:
         else:
             members.add(key)
             if preset is not None:
-                row.setdefault("presets", {})[key] = {"name": preset["name"], "refs": preset["refs"]}
+                row.setdefault("presets", {})[key] = {field: preset[field] for field in ("name", "refs", "diffuse")
+                                                      if field in preset}
         if not row.get("presets"):
             row.pop("presets", None)
         row["materials"] = sorted(members)

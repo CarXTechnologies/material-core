@@ -58,7 +58,7 @@ def inputs(entry, meta):
                 ("Diffuse", "Normal", "Roughness", "Metalic", "Alpha") if mode == "Decal" else
                 ("Diffuse", "Normal", "Roughness", "Metalic"))
     return [
-        {channel: groups[key]["maps"][channel] for channel in channels
+        {channel: groups[key]["maps"][channel][:1] for channel in channels
          if groups[key]["maps"].get(channel) and (channel != "Alpha" or uses_opacity_map(groups[key]))}
         for key in keys[:4]
     ]
@@ -173,7 +173,8 @@ def populate(entries, previous, metadata, root, shared, progress):
         for count, (entry, (data, created)) in enumerate(zip(entries, workers.map(job, entries)), 1):
             entry.update(data)
             built += created
-            placeholder += data["preview_type"] == "placeholder"
+            placeholder += (data["preview_type"] == "placeholder"
+                            and any(group["maps"].get("Diffuse") for group in entry["groups"].values()))
             if progress and (count % 50 == 0 or count == len(entries)):
                 progress(count, len(entries), built)
     return {"materials": len(entries), "created": built, "reused": len(entries) - built, "placeholders": placeholder}
