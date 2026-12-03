@@ -2,6 +2,8 @@
 import re
 
 LIMIT = 4
+LAYER_DECAL = "4 Layer Decal"
+LAYERED_KINDS = {"4L-mat", LAYER_DECAL}
 DRAFT_ID = "@draft-4l"
 LAYER_CHANNELS = {"Diffuse", "Normal", "Roughness", "Alpha", "aoMap"}
 
@@ -27,7 +29,7 @@ def layer_keys(record, metadata):
 def references(record, metadata):
     if record.get("layer_refs"):
         return [tuple(pair) for pair in record["layer_refs"]]
-    keys = layer_keys(record, metadata) if record["kind"] == "4L-mat" else list(record["groups"])
+    keys = layer_keys(record, metadata) if record["kind"] in LAYERED_KINDS else list(record["groups"])
     return [(record["id"], key) for key in keys[:LIMIT]]
 
 
@@ -71,7 +73,9 @@ def resolve_references(entries, aliases, preset):
     return refs
 
 
-def compose(entries, refs, identifier, name):
+def compose(entries, refs, identifier, name, *, kind="4L-mat"):
+    if kind not in LAYERED_KINDS:
+        raise ValueError("Unsupported 4L shader type.")
     if not 1 <= len(refs) <= LIMIT:
         raise ValueError("Add one to four materials to the 4L builder.")
     groups = {}
@@ -87,7 +91,7 @@ def compose(entries, refs, identifier, name):
         groups[f"{slot:02}"] = component
         if component.get("blocking") or not component["maps"].get("Diffuse") or entry.get("recipe") and entry.get("blocking"):
             issues.append(f"Layer {slot}: {component['name']}")
-    return {"id": identifier, "name": name, "category": "Custom 4L", "kind": "4L-mat",
+    return {"id": identifier, "name": name, "category": "Custom 4L", "kind": kind,
             "folder": first["folder"], "anchor": "", "size": first.get("size", ""),
             "layer_refs": [list(pair) for pair in refs], "groups": groups,
             "issues": issues, "blocking": bool(issues)}

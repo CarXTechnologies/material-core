@@ -82,7 +82,7 @@ class SharedCatalog:
                     return
         raise ValueError("The shared recipe changed. Reopen it before deleting.")
 
-    def read_recipes(self):
+    def read_recipes(self, *, exclusions=None):
         legacy, folders, errors, duplicates = {}, {}, [], set()
         for path in self.recipe_paths():
             try:
@@ -93,6 +93,8 @@ class SharedCatalog:
                         raise ValueError("Invalid folder recipe filename.")
                     if any(item["id"] in folders for item in saved["variants"]):
                         raise ValueError("Duplicate material recipe ID.")
+                    if exclusions is not None:
+                        exclusions.update((folder, key) for key in saved.get("excluded", ()))
                     folders.update((item["id"], {**item, "folder_variant": number})
                                    for number, item in enumerate(saved["variants"], 1))
                     continue
@@ -201,7 +203,7 @@ class SharedCatalog:
         else:
             members.add(key)
             if preset is not None:
-                row.setdefault("presets", {})[key] = {field: preset[field] for field in ("name", "refs", "diffuse")
+                row.setdefault("presets", {})[key] = {field: preset[field] for field in ("name", "refs", "diffuse", "kind")
                                                       if field in preset}
         if not row.get("presets"):
             row.pop("presets", None)

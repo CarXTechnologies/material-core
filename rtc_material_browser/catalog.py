@@ -23,7 +23,7 @@ IGNORED_DIRS = {"proxy", "proxies", ".svn", ".rtc_material_browser"}
 FOUR_LAYER = re.compile(r"(?:^|[_ /-])(?:4l|4[_ -]?layers?|layered|four[_ -]?layers?)(?:$|[_ /-])", re.I)
 COVER_INDEX = "index-material-core-library.json"
 LEGACY_INDEXES = ("index-material-core-alpha.json", "index-material-core.json", "index-covers-v2.json", "index-covers.json", "index.json")
-CATALOG_SCHEMA = 8
+CATALOG_SCHEMA = 9
 EMBEDDED_ALPHA_POLICY = 1
 FAINT_ALPHA_MINIMUM = 224
 FAINT_ALPHA_AREA = 0.01
@@ -233,7 +233,7 @@ def merge_old_aliases(entries, previous):
                 for path in paths:
                     owners.setdefault(path.casefold(), {})[entry["id"]] = entry
     for old in previous.values():
-        if old["id"] in current or old["kind"] == "4L-mat":
+        if old["id"] in current or old.get("recipe") or old["kind"] in layers.LAYERED_KINDS:
             continue
         paths = [path for group in old["groups"].values() for path in group["maps"].get("Diffuse", ())]
         if not paths:
@@ -343,8 +343,8 @@ def has_alpha(group):
 
 
 def material_kind(entry, metadata):
-    if entry["kind"] == "4L-mat":
-        return "4L-mat"
+    if entry["kind"] in layers.LAYERED_KINDS:
+        return entry["kind"]
     if entry.get("folder_variant") and entry.get("recipe_kind") == "Standart":
         return "Standart"
     if (entry.get("recipe_kind") == "Decal" or (not entry.get("recipe") and metadata.get("shader_type") == "Decal")
@@ -424,7 +424,8 @@ def scan(root, cache, shared, progress=None, exchange=None):
     metadata = repository.read_tags()["materials"]
     shared_stamp = recipe_stamp(repository)
     svn_stamp = source_stamp(svn_watch_paths(root))
-    recipes_by_id, recipe_errors = repository.read_recipes()
+    exclusions = set()
+    recipes_by_id, recipe_errors = repository.read_recipes(exclusions=exclusions)
     cache_key = data.get("catalog_schema") == CATALOG_SCHEMA and data.get("root") == root_key
     old_folders = data.get("folders", {}) if cache_key else {}
     folders, entries = {}, []
@@ -443,8 +444,10 @@ def scan(root, cache, shared, progress=None, exchange=None):
         folders[folder] = {"files": images, "groups": groups}
         entries.extend(discovered_entries(folder, category, groups, metadata))
 
-    indexed = {entry["id"]: entry for entry in entries}
+    indexed = {entry["id"]: entry for entry in entries if (entry["folder"], entry["id"]) not in exclusions}
     for key, recipe in recipes_by_id.items():
+        if (recipe.get("folder"), key) in exclusions:
+            continue
         try:
             indexed[key] = recipe_record(root, recipe, indexed.get(key))
         except (OSError, TypeError, ValueError, KeyError) as error:
@@ -518,11 +521,13 @@ if __name__ == "__main__":
         record = read_json(recipe, {})
         data, _ = previews.generate(record, {}, {}, root.resolve(), cache.resolve())
         print(json.dumps(data, ensure_ascii=True))
-    elif operation == "gallery_cover":
+    elif operation in {"gallery_cover", "variant_sphere"}:
         import previews
         root, cache, payload = args
         recipe = json.loads(payload)
-        data, _ = previews.generate(recipe["record"], recipe["metadata"], {}, Path(root), Path(cache), edge=768)
+        sphere_card = operation == "variant_sphere"
+        data, _ = previews.generate(recipe["record"], recipe["metadata"], {}, Path(root), Path(cache),
+                                    edge=previews.SIZE if sphere_card else 768, force_sphere=sphere_card)
         print(json.dumps(data, ensure_ascii=True))
     else:
         raise SystemExit(f"Unknown operation: {operation}")

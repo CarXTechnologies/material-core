@@ -4,8 +4,13 @@ from pathlib import Path, PurePosixPath
 import re
 
 
+if __package__:
+    from .layers import LAYER_DECAL, LAYERED_KINDS, LIMIT
+else:
+    from layers import LAYER_DECAL, LAYERED_KINDS, LIMIT
+
 CHANNELS = ("Diffuse", "Normal", "Roughness", "Alpha", "Metalic", "Emission", "aoMap")
-KINDS = {"Auto", "Standart", "Decal", "4L-mat"}
+KINDS = {"Auto", "Standart", "Decal"} | LAYERED_KINDS
 EXPORT_SLOTS = {
     "u_sTexture": "Diffuse",
     "u_sNormalMap": "Normal",
@@ -29,7 +34,7 @@ def validate(recipe):
     identifier, name, kind, layers = (recipe.get(field) for field in ("id", "name", "kind", "layers"))
     if not all(isinstance(value, str) and value.strip() for value in (identifier, name)) or kind not in KINDS:
         raise ValueError("Invalid material recipe.")
-    if not isinstance(layers, list) or not 1 <= len(layers) <= (4 if kind == "4L-mat" else 1):
+    if not isinstance(layers, list) or not 1 <= len(layers) <= (LIMIT if kind in LAYERED_KINDS else 1):
         raise ValueError("A recipe needs one to four layer slots.")
     for layer in layers:
         if not isinstance(layer, dict) or not isinstance(layer.get("maps"), dict):
@@ -55,6 +60,7 @@ VARIANT_CHANNELS = {
     "Standart": ("Diffuse", "Normal", "Roughness"),
     "Decal": ("Diffuse", "Normal", "Roughness", "Alpha"),
     "4L-mat": ("Diffuse", "Normal", "Roughness", "Alpha", "aoMap"),
+    LAYER_DECAL: ("Diffuse", "Normal", "Roughness", "Alpha", "aoMap"),
 }
 
 
@@ -65,6 +71,9 @@ def validate_folder(document):
     variants = document["variants"]
     if not isinstance(variants, list) or not variants:
         raise ValueError("A folder recipe needs at least one variation.")
+    excluded = document.get("excluded", [])
+    if not isinstance(excluded, list) or any(not isinstance(key, str) or not key for key in excluded):
+        raise ValueError("Invalid excluded variations.")
     identifiers = set()
     for item in variants:
         if not isinstance(item, dict):
@@ -73,6 +82,8 @@ def validate_folder(document):
         if item.get("folder") != folder or item["id"] in identifiers:
             raise ValueError("Invalid or duplicate folder variation.")
         identifiers.add(item["id"])
+    if identifiers.intersection(excluded):
+        raise ValueError("A variation cannot be both saved and excluded.")
     return document
 
 
@@ -97,12 +108,12 @@ def import_export(descriptor, data, locate):
         if not isinstance(material, dict):
             skipped += 1
             continue
-        engine_type = material.get("type", "")
-        if "decal" in engine_type and "layers4" in engine_type:
-            skipped += 1
-            continue
-        kind = "4L-mat" if engine_type == "layers4" else "Decal" if "decal" in engine_type or "alpha" in engine_type else "Auto"
-        slots = [{"name": f"{index + 1:02}", "maps": {}} for index in range(4 if kind == "4L-mat" else 1)]
+        engine_type = str(material.get("type", "")).casefold()
+        if "layers4" in engine_type:
+            kind = LAYER_DECAL if "decal" in engine_type else "4L-mat"
+        else:
+            kind = "Decal" if "decal" in engine_type or "alpha" in engine_type else "Auto"
+        slots = [{"name": f"{index + 1:02}", "maps": {}} for index in range(LIMIT if kind in LAYERED_KINDS else 1)]
         missing, notes = [], []
         folder = ""
         for item in material.get("textures", ()):

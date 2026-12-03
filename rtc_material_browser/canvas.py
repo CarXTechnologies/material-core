@@ -16,8 +16,9 @@ from .display_scale import interface_scale
 from .drag_overlay import DragOverlay, get_api
 from .drawing import Painter
 from .live_preview import CHANNELS, LivePreview
-from .metadata_editor import MetadataEditor, NameEditor
+from .metadata_editor import MetadataEditor, NameEditor, TextField
 from .recipe_editor import FolderRecipeEditor
+from .recipes import VARIANT_CHANNELS
 
 HOVER_PREVIEW_DELAY = 0.65
 HOVER_TIME = 0.14
@@ -138,7 +139,11 @@ class Browser:
         self.card_motion_started = 0.0
         self.motion_end = 0.0
         self.motion_timer = self.animation_frame
-        self.search = self.tag = ""
+        self.search_field = TextField()
+        self.text_drag = None
+        self.tag = ""
+        self.variant_family = None
+        self.variant_scroll = 0
         self.category = self.initial_category()
         self.collection = ""
         self.collection_picker = None
@@ -162,6 +167,7 @@ class Browser:
         self.builder_open = False
         self.builder_height = BUILDER_HEIGHT
         self.layer_refs = []
+        self.layer_kind = "4L-mat"
         self.layer_name = ""
         self.layer_press = None
         self.layer_drag = None
@@ -260,6 +266,7 @@ class Browser:
             return None
         if not self.visible():
             self.clear_drag()
+            self.text_drag = None
             self.set_cursor(False)
             self.clear_hover()
             self.card_menu = None
@@ -554,8 +561,8 @@ class Browser:
         p.round_rect(x + 5, y + 33, width - 10, height - 38, 6, MATTE)
         if cover := self.config.cover(entry):
             p.image(cover, x + 7, y + 34 + lifted, width - 14, height - 43)
-        badges = ["4L"] if entry["kind"] == "4L-mat" else []
-        if entry["kind"] == "Decal" or (entry["kind"] == "4L-mat" and any(
+        badges = ["4L"] if entry["kind"] in layers.LAYERED_KINDS else []
+        if entry["kind"] in {"Decal", layers.LAYER_DECAL} or (entry["kind"] in layers.LAYERED_KINDS and any(
                 group["maps"].get("Diffuse") and catalog.has_alpha(group) for group in entry["groups"].values())):
             badges.append("DL")
         family = self.config.variants.get(entry.get("family"), ())
@@ -656,33 +663,63 @@ class Browser:
         scale = self.painter.scale
         return int(region.width / scale), int(region.height / scale)
 
-    def metadata_field(self, draft, key, x, y, width, placeholder=""):
-        field = draft.fields[key]
+    @property
+    def search(self):
+        return self.search_field.text
+
+    @search.setter
+    def search(self, value):
+        self.search_field = TextField(value)
+
+    def text_field(self, field, x, y, width, action, active, placeholder="", *, height=32, icon=None):
+        if width < 20:
+            return
         p = self.painter
-        active = draft.focus == key
-        self.hit(x, y, width, 32, ("meta_field", key))
-        p.surface(x, y, width, 32, 6, BG, appearance.theme.accent if active else LINE)
+        self.hit(x, y, width, height, action)
+        p.surface(x, y, width, height, 6, BG, appearance.theme.accent if active else LINE)
+        padding = 30 if icon else 10
+        if icon:
+            p.icon(icon, x + 15, y + height / 2, MUTED)
+        limit = max(1, width - padding - 9)
         measure = lambda value: p.text_width(value, 13)
-        start = 0
-        if active:
-            start = field.cursor
-            while start > 0 and measure(field.text[start - 1:field.cursor]) <= width - 20:
-                start -= 1
-        end = max(start, field.cursor) if active else start
-        while end < len(field.text) and measure(field.text[start:end + 1]) < width - 19:
+        start = min(field.view[1], field.cursor) if active else 0
+        while active and start < field.cursor and measure(field.text[start:field.cursor]) > limit:
+            start += 1
+        end = start
+        while end < len(field.text) and measure(field.text[start:end + 1]) <= limit:
             end += 1
         visible = field.text[start:end]
-        draft.field_views[key] = (x + 10, start, visible)
+        field.view = (x + padding, start, visible)
         if active:
             a, b = field.selection
             left = measure(field.text[start:max(start, min(a, end))])
             right = measure(field.text[start:max(start, min(b, end))])
             if left < right:
-                p.rect(x + 10 + left, y + 7, right - left, 18, appearance.theme.dark)
-            caret = x + 10 + measure(field.text[start:field.cursor])
-            p.rect(caret, y + 7, 1, 18, appearance.theme.accent)
-        p.text(x + 10, y + 10, visible or (placeholder if not field.text else ""), TEXT if visible else MUTED,
-               width=width - 18)
+                p.rect(x + padding + left, y + (height - 18) / 2, right - left, 18, appearance.theme.dark)
+            caret = x + padding + measure(field.text[start:field.cursor])
+            p.rect(caret, y + (height - 18) / 2, 1, 18, appearance.theme.accent)
+        p.text(x + padding, y + (height - 12) / 2, visible or (placeholder if not field.text else ""),
+               TEXT if visible else MUTED, width=limit + 1)
+
+    def metadata_field(self, draft, key, x, y, width, placeholder=""):
+        self.text_field(draft.fields[key], x, y, width, ("meta_field", key), draft.focus == key, placeholder)
+
+    def place_caret(self, field, extend=False):
+        x, start, visible = field.view
+        target = self.mouse[0] - x
+        position = min(range(len(visible) + 1),
+                       key=lambda index: abs(self.painter.text_width(visible[:index], 13) - target))
+        if extend and target < 0 and field.cursor == start:
+            position = -1
+        elif extend and target > self.painter.text_width(visible, 13) and field.cursor == start + len(visible):
+            position += 1
+        field.select(start + position, extend)
+
+    def select_text(self, field, extend=False, word=False):
+        self.place_caret(field, extend)
+        if word:
+            field.select_word()
+        self.text_drag = field
 
     def draw_metadata_editor(self, width, height):
         draft = self.metadata_editor
@@ -754,7 +791,7 @@ class Browser:
                         ("recipe_delete", None), height=28)
         lower, upper = y + 72, top - 63
         compact = panel_w < 540
-        heights = [max(154, 58 + 37 * len(card.channels) + (30 if card.kind == "4L-mat" else 0)) +
+        heights = [max(154, 58 + 37 * len(card.channels) + (30 if card.kind in layers.LAYERED_KINDS else 0)) +
                    (80 if compact else 0) for card in draft.variations]
         draft.scroll_limit = max(0, sum(heights) + 10 * (len(heights) - 1) - (upper - lower))
         if draft.initial_scroll:
@@ -802,17 +839,24 @@ class Browser:
         menu = None
         if lower <= top - 42 and top <= upper:
             p.text(control_x, top - 25, tr("Variant {number}", number=index + 1), size=15, width=120)
-            menu_x = max(control_x + 96, control_right - 148)
-            self.button(menu_x, top - 38, control_right - menu_x, tr("Standard" if card.kind == "Standart" else card.kind), ("recipe_kind", index),
+            menu_right = control_right
+            if len(draft.variations) > 1:
+                label = tr("Remove variation") if control_right - control_x >= 435 else ""
+                button_width = 132 if label else 25
+                menu_right -= button_width + 5
+                self.button(control_right - button_width, top - 38, button_width, label,
+                            ("recipe_remove", index), height=28, icon="close" if not label else None)
+            menu_x = max(control_x + 76, menu_right - 165)
+            self.button(menu_x, top - 38, menu_right - menu_x, tr("Standard" if card.kind == "Standart" else card.kind), ("recipe_kind", index),
                         height=28, icon="chevron")
             if draft.menu == index:
-                menu = (index, menu_x, control_right, top - 38)
+                menu = (index, menu_x, menu_right, top - 38)
         preview_space = 75 if compact else 128
         preview_y = top - (129 if compact else 145)
         if preview_y >= lower and preview_y + preview_space <= upper:
             self.draw_recipe_sphere(draft, card, (right - preview_space - 15, preview_y, preview_space))
         row_top = top - 50 - (80 if compact else 0)
-        if card.kind == "4L-mat":
+        if card.kind in layers.LAYERED_KINDS:
             if lower <= row_top - 24 and row_top <= upper:
                 p.text(control_x, row_top - 15, tr("Layer"), MUTED, size=11, width=52)
                 for slot in range(layers.LIMIT):
@@ -827,26 +871,22 @@ class Browser:
             p.text(control_x, line + 10, tr(channel), size=11, width=label_w - 4)
             field_x = control_x + label_w
             value = card.fields[channel]
-            clear_width = 33 if value else 0
-            browse_width = control_right - field_x - clear_width
-            action = ("recipe_browse", (index, channel))
-            hover = self.hit(field_x, line, browse_width, 32, action)
-            p.surface(field_x, line, browse_width, 32, 7, HOVER if hover else BG, LINE)
-            p.icon("folder", field_x + 14, line + 16, appearance.theme.label if hover else MUTED)
-            label = value or tr("Choose texture…")
-            if value and browse_width < 330:
-                label = Path(value).name
-            p.text(field_x + 29, line + 10, label, TEXT if value else MUTED, width=browse_width - 37)
+            path_key = (index, card.slot, channel)
+            right_buttons = 62 if value else 31
+            self.text_field(draft.path_field(path_key), field_x, line, control_right - field_x - right_buttons,
+                            ("recipe_path", path_key), draft.path_focus == path_key, tr("Choose texture…"))
+            self.button(control_right - right_buttons + 2, line, 27, "", ("recipe_browse", (index, channel)),
+                        icon="folder")
             if value:
                 self.button(control_right - 29, line, 29, "", ("recipe_clear", (index, channel)), icon="close")
         return menu
 
     def draw_recipe_kinds(self, index, left, right, anchor, lower, upper):
-        kinds = ("Standart", "Decal", "4L-mat")
-        y = min(upper - 92, max(lower, anchor - 92))
-        self.painter.surface(left, y, right - left, 91, 7, PANEL, appearance.theme.border)
-        for row, kind in enumerate(kinds):
-            self.button(left + 3, y + 62 - row * 28, right - left - 6, tr("Standard" if kind == "Standart" else kind),
+        menu_height = 7 + len(VARIANT_CHANNELS) * 28
+        y = min(upper - menu_height, max(lower, anchor - menu_height))
+        self.painter.surface(left, y, right - left, menu_height, 7, PANEL, appearance.theme.border)
+        for row, kind in enumerate(VARIANT_CHANNELS):
+            self.button(left + 3, y + menu_height - 29 - row * 28, right - left - 6, tr("Standard" if kind == "Standart" else kind),
                         ("recipe_choose_kind", (index, kind)), height=25)
 
     def draw_recipe_sphere(self, draft, card, bounds):
@@ -869,7 +909,7 @@ class Browser:
         if not self.live_error:
             try:
                 self.live.draw((x + edge / 2, y + edge / 2), (edge * 0.46, edge * 0.46), textures, (0.0, 0.0),
-                               1.0, False, card.kind == "Decal")
+                               1.0, False, card.kind in {"Decal", layers.LAYER_DECAL})
             except (RuntimeError, ValueError) as error:
                 self.live_error = str(error)
 
@@ -885,7 +925,9 @@ class Browser:
                 self.delete_recipe_draft()
             return
         if kind == "ESC":
-            if draft.menu is not None:
+            if draft.path_focus is not None:
+                draft.path_focus = None
+            elif draft.menu is not None:
                 draft.menu = None
             else:
                 self.recipe_editor = None
@@ -895,6 +937,12 @@ class Browser:
             draft.menu = None
         elif kind == "LEFTMOUSE":
             action, value = self.action_at(self.mouse) or (None, None)
+            if action == "recipe_path":
+                extend = event.shift and draft.path_focus == value
+                draft.path_focus, draft.active, draft.menu = value, value[0], None
+                self.select_text(draft.path_field(value), extend, getattr(event, "value", "PRESS") == "DOUBLE_CLICK")
+                return
+            draft.path_focus = None
             if action == "recipe_kind":
                 draft.active = value
                 draft.menu = None if draft.menu == value else value
@@ -904,6 +952,8 @@ class Browser:
                 self.recipe_editor = None
             elif action == "recipe_add":
                 draft.add()
+            elif action == "recipe_remove":
+                draft.remove(value)
             elif action == "recipe_delete" and draft.can_delete:
                 draft.confirm_delete = True
                 draft.error = ""
@@ -926,6 +976,16 @@ class Browser:
                 self.save_recipe_draft()
         elif kind in {"RET", "NUMPAD_ENTER"} and event.ctrl:
             self.save_recipe_draft()
+        elif draft.path_focus is not None:
+            if kind in {"RET", "NUMPAD_ENTER", "TAB"}:
+                draft.path_focus = None
+            else:
+                key = draft.path_focus
+                field = draft.path_field(key)
+                field.key(event, context.window_manager)
+                index, slot, channel = key
+                draft.variations[index].slots[slot][channel] = field.text
+                draft.error = ""
 
     def delete_recipe_draft(self):
         draft = self.recipe_editor
@@ -937,6 +997,7 @@ class Browser:
         removed = draft.expected["variants"] if draft.expected is not None else (draft.material_recipe,)
         for variant in removed:
             self.config.gallery_covers.pop(variant["id"], None)
+            self.config.variant_spheres.pop(variant["id"], None)
         self.detail = self.map = None
         self.config.status = tr("Recipe deleted. Updating the catalog…")
         self.recipe_editor = None
@@ -951,6 +1012,9 @@ class Browser:
             return
         for variant in payload["variants"]:
             self.config.gallery_covers.pop(variant["id"], None)
+            self.config.variant_spheres.pop(variant["id"], None)
+        if self.detail in payload.get("excluded", ()):
+            self.detail = payload["variants"][0]["id"]
         self.map = None
         self.config.status = tr("Shared recipe saved. Updating the catalog…")
         self.recipe_editor = None
@@ -971,14 +1035,10 @@ class Browser:
         self.button(left + inner - 163, y + 15, 72, tr("Cancel"), ("name_cancel", None))
         self.button(left + inner - 83, y + 15, 83, draft.action, ("name_save", None), primary=True)
 
-    def focus_field(self, draft, key, extend=False):
-        field = draft.fields[key]
-        x, offset, visible = draft.field_views[key]
-        target = self.mouse[0] - x
-        position = min(range(len(visible) + 1),
-                       key=lambda index: abs(self.painter.text_width(visible[:index], 13) - target))
-        field.select(offset + position, extend and draft.focus == key)
+    def focus_field(self, draft, key, event):
+        extend = event.shift and draft.focus == key
         draft.focus = key
+        self.select_text(draft.fields[key], extend, event.value == "DOUBLE_CLICK")
 
     def save_name_draft(self):
         draft = self.name_editor
@@ -992,7 +1052,7 @@ class Browser:
                 self.config.create_collection(name)
                 self.config.status = tr("Created collection: {name}", name=name)
             else:
-                self.config.save_preset(name, draft.refs, draft.collection)
+                self.config.save_preset(name, draft.refs, draft.collection, kind=draft.kind)
                 self.layer_name = name
                 title = dict(self.collection_labels(include_ignore=False)).get(draft.collection, tr("Shared recipes"))
                 self.collection_picker = None
@@ -1015,7 +1075,7 @@ class Browser:
             elif action == "name_save":
                 self.save_name_draft()
             elif action == "meta_field":
-                self.focus_field(self.name_editor, key, event.shift)
+                self.focus_field(self.name_editor, key, event)
         else:
             self.name_editor.fields["name"].key(event, context.window_manager)
 
@@ -1071,7 +1131,8 @@ class Browser:
         if event.type in {"MOUSEMOVE", "INBETWEEN_MOUSEMOVE"}:
             self.set_cursor(inside)
             return self.action_at(previous_mouse) != self.action_at(self.mouse)
-        if event.value != "PRESS":
+        if event.value != "PRESS" and not (event.value == "DOUBLE_CLICK" and
+                                            (self.action_at(self.mouse) or (None,))[0] in {"meta_field", "recipe_path"}):
             return False
         if self.name_editor:
             if inside or event.type == "ESC":
@@ -1096,7 +1157,7 @@ class Browser:
             elif action == "meta_save":
                 self.save_metadata_draft()
             elif action == "meta_field":
-                self.focus_field(draft, value, event.shift)
+                self.focus_field(draft, value, event)
             elif action in {"meta_suggest", "meta_add"}:
                 draft.add_tags(value)
             elif action == "meta_remove":
@@ -1131,11 +1192,12 @@ class Browser:
         return ("4L — " + " + ".join(names))[:95]
 
     def draft_record(self):
-        return layers.compose(self.config.entries, self.layer_refs, layers.DRAFT_ID, self.draft_name())
+        return layers.compose(self.config.entries, self.layer_refs, layers.DRAFT_ID, self.draft_name(), kind=self.layer_kind)
 
     def remove_layer(self, index):
         self.layer_refs.pop(index)
         if not self.layer_refs:
+            self.layer_kind = "4L-mat"
             self.layer_name = ""
 
     def builder_entry(self, index):
@@ -1148,23 +1210,26 @@ class Browser:
             return tr("Missing layer"), None
         texture = diffuse[0]
         preview = self.config.map_previews.get(texture, {}).get("path")
-        label = entry["groups"][group]["name"] if entry["kind"] == "4L-mat" else (
+        label = entry["groups"][group]["name"] if entry["kind"] in layers.LAYERED_KINDS else (
             self.config.metadata.get(source, {}).get("name") or entry["name"])
-        return label, preview if entry["kind"] == "4L-mat" and preview else self.config.cover(entry)
+        return label, preview if entry["kind"] in layers.LAYERED_KINDS and preview else self.config.cover(entry)
 
-    def add_to_builder(self, key, slot=None):
+    def add_to_builder(self, key, slot=None, *, replace=False):
         entry = self.config.entries[key]
         refs = layers.references(entry, self.config.metadata.get(key, {}))
         if not refs or entry.get("recipe") and entry.get("blocking") or entry.get("review_only"):
             raise ValueError(tr("Resolve the unconfirmed texture maps in Edit recipe before applying."))
-        if entry["kind"] == "4L-mat":
+        if replace and slot is not None and slot < len(self.layer_refs) and len(refs) == 1:
+            self.layer_refs[slot] = refs[0]
+        elif entry["kind"] in layers.LAYERED_KINDS:
             if slot is not None and self.layer_refs:
                 raise ValueError(tr("Use Load layers into 4L palette to replace the current mix."))
             self.layer_refs = refs
+            self.layer_kind = entry["kind"]
             self.layer_name = self.config.metadata.get(key, {}).get("name") or entry["name"]
             for source, group in refs:
                 component = self.config.entries.get(source)
-                if component and component["kind"] == "4L-mat" and group in component["groups"]:
+                if component and component["kind"] in layers.LAYERED_KINDS and group in component["groups"]:
                     if diffuse := component["groups"][group]["maps"].get("Diffuse"):
                         self.config.preview(diffuse[0])
         elif len(self.layer_refs) < layers.LIMIT:
@@ -1172,7 +1237,7 @@ class Browser:
         else:
             raise ValueError(tr("All four slots are filled. Remove a layer first."))
         self.builder_open = True
-        self.config.status = tr("Loaded {name}", name=entry["name"]) if entry["kind"] == "4L-mat" else tr("Added {name}", name=entry["name"])
+        self.config.status = tr("Loaded {name}", name=entry["name"]) if entry["kind"] in layers.LAYERED_KINDS else tr("Added {name}", name=entry["name"])
 
     def draw_card_menu(self, width, height):
         key, (pointer_x, pointer_y) = self.card_menu
@@ -1194,7 +1259,7 @@ class Browser:
             (tr("Add to collection"), "collections"),
             (tr("Open first layer on SVN") if entry.get("layer_refs") else tr("Open on SVN"), "folder"),
             (tr("Add tag"), "add_tag"),
-            (tr("Load layers into 4L palette") if entry["kind"] == "4L-mat" else tr("Add to 4L palette"), "builder_add"),
+            (tr("Load layers into 4L palette") if entry["kind"] in layers.LAYERED_KINDS else tr("Add to 4L palette"), "builder_add"),
             (tr("Remove from Ignore List") if key in self.config.ignored else tr("To Ignore List"), "ignore"),
         ]
         for index, (label, action) in enumerate(rows, 1):
@@ -1238,7 +1303,7 @@ class Browser:
         extra = self.builder_height - BUILDER_HEIGHT
         p.surface(x, y, width - 24, self.builder_height - 9, 10, PANEL, mix_color(LINE, appearance.theme.accent, 0.25))
         p.text(x + 12, y + 105 + extra, tr("4L palette"), size=15, width=110)
-        p.text(x + 113, y + 106 + extra, f"{len(self.layer_refs)}/4", appearance.theme.label, size=11)
+        p.text(x + 113, y + 106 + extra, f"{len(self.layer_refs)}/4" + (" · DL" if self.layer_kind == layers.LAYER_DECAL else ""), appearance.theme.label, size=11)
         name_x = x + 142
         if self.layer_refs and width - name_x - 54 >= 53:
             self.button(name_x, y + 94 + extra, width - name_x - 54, self.layer_name or tr("Name 4L"),
@@ -1254,7 +1319,7 @@ class Browser:
             hover = self.hit(slot_x, slot_y, slot_width, slot_height, ("layer_slot", index))
             active = index < len(self.layer_refs)
             fill = CARD if active else BG
-            border = appearance.theme.accent if hover and self.layer_drag is not None else LINE
+            border = appearance.theme.accent if hover and (self.drag or self.layer_drag is not None) else LINE
             p.surface(slot_x, slot_y, slot_width, slot_height, 7, fill, border)
             if active and index != self.layer_drag:
                 name, preview = self.builder_entry(index)
@@ -1325,7 +1390,8 @@ class Browser:
     def draw_gallery(self, width, height):
         p = self.painter
         y = height - 109
-        self.button(16, y, max(60, width - 32), self.search + ("  |" if self.typing else "") if self.search or self.typing else tr("Search names or tags"), ("search", None), self.typing, 36, icon="search")
+        self.text_field(self.search_field, 16, y, max(60, width - 32), ("search", None), self.typing,
+                        tr("Search names or tags"), height=36, icon="search")
         y -= 42
         collection_width = min(148, max(98, width // 3))
         filter_width = max(38, (width - collection_width - 46) // 2)
@@ -1424,18 +1490,12 @@ class Browser:
         self.button(right - 126, toolbar - 106, 126, tr("Edit recipe"), ("edit_recipe", key), height=27)
         variants = self.config.variants.get(entry.get("family"), ())
         variants = [item for item in variants if item["id"] not in self.config.ignored or item is entry]
-        if len(variants) > 1:
-            index = next(i for i, item in enumerate(variants) if item["id"] == key)
-            next_variant = variants[(index + 1) % len(variants)]["id"]
-            self.button(right - 126, toolbar - 73, 126, tr("Variant {index}/{total}", index=index + 1, total=len(variants)),
-                        ("details", next_variant), height=26, icon="chevron")
-
         title = data.get("name") or entry["name"]
         p.text(17, toolbar - 32, title, size=25, width=width - 34)
         p.text(18, toolbar - 54, f'{tr(entry["kind"])}   ·   {tr("Buildings") if entry["category"] == DEFAULT_CATEGORY else entry["category"]}   ·   {entry.get("size") or "—"}',
                appearance.theme.label, size=12, width=width - 36)
         p.text(18, toolbar - 74, tr("Tags") + "  " + (", ".join(data.get("tags", [])) or "—"),
-               MUTED, size=11, width=width - (155 if len(variants) > 1 else 36))
+               MUTED, size=11, width=width - 36)
         if entry.get("issues"):
             p.text(18, toolbar - 95, tr(entry["issues"][0]), appearance.theme.label, size=11, width=right - 153)
         else:
@@ -1443,6 +1503,8 @@ class Browser:
 
         floor = self.content_bottom + 9
         top = toolbar - 111
+        if len(variants) > 1:
+            top = self.draw_variant_cards(variants, entry, width, top)
         available = top - floor
         if available < 80:
             return
@@ -1473,7 +1535,7 @@ class Browser:
                        MUTED, width=width - 54)
 
         groups = entry["groups"].values()
-        maps = [(f'{group["name"]} · {tr(channel)}' if entry["kind"] == "4L-mat" else tr(channel), relative)
+        maps = [(f'{group["name"]} · {tr(channel)}' if entry["kind"] in layers.LAYERED_KINDS else tr(channel), relative)
                 for group in groups for channel, paths in group["maps"].items()
                 if channel != "Preview" for relative in paths]
         label = {None: tr("Cover"), "@live": tr("Interactive 3D")}.get(selection)
@@ -1510,6 +1572,39 @@ class Browser:
                 p.text(tile_x + w / 2 - 9, floor + tile_h / 2 + 2, "↻", appearance.theme.accent, size=21)
             p.text(tile_x + 6, floor + 6, name, appearance.theme.label if value == selection else TEXT, size=11, width=w - 12)
 
+    def draw_variant_cards(self, variants, entry, width, top):
+        tile_height = 70
+        tile_width = 90
+        visible = max(1, (width - 96) // tile_width)
+        limit = max(0, len(variants) - visible)
+        if entry["family"] != self.variant_family:
+            selected = next(index for index, item in enumerate(variants) if item["id"] == entry["id"])
+            self.variant_family = entry["family"]
+            self.variant_scroll = selected
+        self.variant_scroll = min(self.variant_scroll, limit)
+        y = top - tile_height - 21
+        self.painter.text(17, top - 12, tr("Variants"), MUTED, size=11)
+        if self.variant_scroll:
+            self.button(16, y, 23, "", ("variant_scroll", -1), height=tile_height, icon="previous")
+        if self.variant_scroll < limit:
+            self.button(width - 39, y, 23, "", ("variant_scroll", 1), height=tile_height, icon="next")
+        for index, item in enumerate(variants[self.variant_scroll:self.variant_scroll + visible], self.variant_scroll):
+            x = 45 + tile_width * (index - self.variant_scroll)
+            key = item["id"]
+            selected = key == entry["id"]
+            hover = self.hit(x, y, tile_width - 6, tile_height, ("details", key))
+            self.painter.surface(x, y, tile_width - 6, tile_height, 7, HOVER if hover else CARD,
+                                 appearance.theme.accent if selected else LINE)
+            if item["kind"] == "Decal":
+                self.config.gallery_cover(item, sphere=True)
+                preview = self.config.variant_spheres.get(key)
+            else:
+                preview = self.config.cover(item)
+            self.painter.image(preview, x + 5, y + 18, tile_width - 16, tile_height - 21)
+            self.painter.text(x + 6, y + 5, tr("Variant {number}", number=index + 1),
+                              appearance.theme.label if selected else TEXT, size=10, width=tile_width - 18)
+        return y - 8
+
     def draw_author(self, entry, right, y):
         key = entry["id"]
         author = self.config.authors.get(key)
@@ -1525,7 +1620,7 @@ class Browser:
 
     def live_group(self, entry):
         keys = list(entry["groups"])
-        if entry["kind"] == "4L-mat":
+        if entry["kind"] in layers.LAYERED_KINDS:
             try:
                 keys = layers.layer_keys(entry, self.config.metadata.get(entry["id"], {}))
             except ValueError:
@@ -1596,7 +1691,7 @@ class Browser:
             try:
                 self.live.draw((x + width / 2, y + height / 2), (width / 2, height / 2), textures,
                                self.live_angles, self.live_zoom, self.live_plane,
-                               entry["kind"] == "Decal" or catalog.has_alpha(group))
+                               entry["kind"] in {"Decal", layers.LAYER_DECAL} or catalog.has_alpha(group))
             except (RuntimeError, ValueError) as error:
                 self.live_error = str(error)
         self.hit(x, y, width, height, ("orbit", None))
@@ -1674,7 +1769,7 @@ class Browser:
                 if not inside:
                     self.apply_at_drop(context, key, location)
                 elif self.builder_open and (slot := self.layer_slot_at(*self.mouse)) is not None:
-                    self.add_to_builder(key, slot)
+                    self.add_to_builder(key, slot, replace=True)
         except (OSError, ValueError, RuntimeError, KeyError) as error:
             self.config.status = str(error)
         finally:
@@ -1723,7 +1818,7 @@ class Browser:
             if name == "collection_member" and key == layers.DRAFT_ID:
                 title = dict(self.collection_labels(include_ignore=False)).get(value, tr("Shared recipes"))
                 self.name_editor = NameEditor(tr("Add 4L preset to {title}", title=title), tr("Add"), name=self.draft_name(),
-                                              collection=value, refs=tuple(self.layer_refs))
+                                              collection=value, refs=tuple(self.layer_refs), kind=self.layer_kind)
                 self.name_editor.fields["name"].anchor = 0
                 return
             self.collection_picker = None
@@ -1782,6 +1877,8 @@ class Browser:
             self.config.preview(value)
         elif name == "map_fit":
             self.reset_map_view()
+        elif name == "variant_scroll":
+            self.variant_scroll = max(0, self.variant_scroll + value)
         elif name == "strip_scroll":
             self.detail_scroll = min(self.detail_limit, max(0, self.detail_scroll + value))
         elif name == "live":
@@ -1847,6 +1944,16 @@ class Browser:
         x, y = self.mouse
         width, height = self.logical_size(region)
         inside = 0 <= x < width and 0 <= y < height
+        if self.text_drag is not None:
+            if event.type in {"MOUSEMOVE", "INBETWEEN_MOUSEMOVE"}:
+                self.place_caret(self.text_drag, extend=True)
+                area.tag_redraw()
+                return {"RUNNING_MODAL"}
+            if event.type == "LEFTMOUSE" and event.value == "RELEASE":
+                self.text_drag = None
+                return {"RUNNING_MODAL"}
+            if event.type == "WINDOW_DEACTIVATE":
+                self.text_drag = None
         if self.metadata_editor or self.name_editor or self.recipe_editor:
             if self.metadata_event(context, event, inside, previous_mouse):
                 area.tag_redraw()
@@ -1988,6 +2095,11 @@ class Browser:
             return {"RUNNING_MODAL"}
         if not inside:
             return {"PASS_THROUGH"}
+        if event.type == "LEFTMOUSE" and event.value == "DOUBLE_CLICK" and self.action_at(self.mouse) == ("search", None):
+            self.typing = True
+            self.select_text(self.search_field, word=True)
+            area.tag_redraw()
+            return {"RUNNING_MODAL"}
         if event.value == "PRESS":
             if event.type == "ESC":
                 if self.typing:
@@ -2040,7 +2152,10 @@ class Browser:
                     self.dismiss()
                     return {"FINISHED"}
                 try:
-                    if action and action[0] == "card" and not (self.menu or self.card_menu or self.collection_picker):
+                    if action == ("search", None) and not (self.menu or self.card_menu or self.collection_picker):
+                        self.select_text(self.search_field, extend=event.shift and self.typing)
+                        self.typing = True
+                    elif action and action[0] == "card" and not (self.menu or self.card_menu or self.collection_picker):
                         cx, cy, width, height, _ = next(hit for hit in self.hits if hit[-1] == action)
                         self.pressed = Grab(action[1], *self.pointer, (x - cx) * scale, (y - cy) * scale,
                                             width * scale, height * scale)
@@ -2067,15 +2182,11 @@ class Browser:
             elif self.typing:
                 if event.type in {"RET", "NUMPAD_ENTER"}:
                     self.typing = False
-                elif event.type == "BACK_SPACE":
-                    self.search = self.search[:-1]
-                elif event.type == "V" and event.ctrl:
-                    self.search += context.window_manager.clipboard.replace("\n", " ")[:250]
-                elif event.type == "A" and event.ctrl:
-                    self.search = ""
-                elif event.unicode and event.unicode.isprintable() and not event.ctrl:
-                    self.search += event.unicode
-                self.scroll = 0
+                else:
+                    before = self.search
+                    self.search_field.key(event, context.window_manager)
+                    if self.search != before:
+                        self.scroll = 0
             elif event.type == "F" and not (event.ctrl or event.alt or event.shift or event.oskey or event.is_repeat):
                 key = self.catalog_card_under_pointer(include_buttons=True)
                 if key is not None:

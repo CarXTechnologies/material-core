@@ -8,11 +8,11 @@ from PIL import Image, ImageDraw, ImageOps
 
 if __package__:
     from .catalog import uses_opacity_map
-    from .layers import layer_keys
+    from .layers import LAYERED_KINDS, LAYER_DECAL, layer_keys
     from .studio_preview import SIZE, TEXTURE_EDGE, decal, sphere
 else:
     from catalog import uses_opacity_map
-    from layers import layer_keys
+    from layers import LAYERED_KINDS, LAYER_DECAL, layer_keys
     from studio_preview import SIZE, TEXTURE_EDGE, decal, sphere
 
 SCHEMA = 2
@@ -47,7 +47,7 @@ def missing_preview():
 def inputs(entry, meta):
     groups = entry["groups"]
     mode = entry["kind"]
-    if mode == "4L-mat":
+    if mode in LAYERED_KINDS:
         try:
             keys = layer_keys(entry, meta)
         except ValueError:
@@ -55,7 +55,7 @@ def inputs(entry, meta):
     else:
         keys = list(groups)[:1]
     channels = (("Diffuse", "Normal", "Roughness") if mode == "4L-mat" else
-                ("Diffuse", "Normal", "Roughness", "Metalic", "Alpha") if mode == "Decal" else
+                ("Diffuse", "Normal", "Roughness", "Metalic", "Alpha") if mode in {"Decal", LAYER_DECAL} else
                 ("Diffuse", "Normal", "Roughness", "Metalic"))
     return [
         {channel: groups[key]["maps"][channel][:1] for channel in channels
@@ -97,12 +97,12 @@ def save_preview(image, target, comment):
         temporary.unlink(missing_ok=True)
 
 
-def generate(entry, meta, previous, root, shared, edge=SIZE):
+def generate(entry, meta, previous, root, shared, edge=SIZE, *, force_sphere=False):
     layers = [{channel: [local_source(root, path) for path in candidates]
                for channel, candidates in layer.items()} for layer in inputs(entry, meta)]
     paths = [source for layer in layers for candidates in layer.values() for source in candidates]
     stamps = [version for _, version in paths]
-    directory = DIRECTORY if edge == SIZE else f"gallery-covers-v1/{edge}"
+    directory = "variant-spheres-v1" if force_sphere else DIRECTORY if edge == SIZE else f"gallery-covers-v1/{edge}"
     if previous.get("preview_inputs") == stamps and previous.get("preview_type") in {"generated", "placeholder"}:
         filename = previous["thumb"]
         if filename.startswith(directory + "/") and (shared / filename).is_file():
@@ -150,7 +150,7 @@ def generate(entry, meta, previous, root, shared, edge=SIZE):
         materials.append(maps)
     if not materials:
         cover, preview_type = missing_preview(), "placeholder"
-    elif mode == "Decal":
+    elif mode == "Decal" and not force_sphere:
         cover, preview_type = decal(materials[0], edge), "generated"
     else:
         cover, preview_type = sphere(materials, edge), "generated"

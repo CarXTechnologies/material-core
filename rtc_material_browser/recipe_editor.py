@@ -9,11 +9,12 @@ from bpy_extras.io_utils import ImportHelper
 
 from . import catalog, layers, recipes
 from .appearance import tr
+from .metadata_editor import TextField
 
 
 class Variation:
     def __init__(self, entry, metadata, saved=None):
-        if entry["kind"] == "4L-mat":
+        if entry["kind"] in layers.LAYERED_KINDS:
             try:
                 order = layers.layer_keys(entry, metadata)
             except ValueError:
@@ -40,7 +41,7 @@ class Variation:
     def kind(self, value):
         self.recipe["kind"] = value
         self.slot = 0
-        if value == "4L-mat":
+        if value in layers.LAYERED_KINDS:
             while len(self.slots) < layers.LIMIT:
                 self.slots.append({channel: "" for channel in recipes.CHANNELS})
 
@@ -53,7 +54,7 @@ class Variation:
         return self.slots[self.slot]
 
     def payload(self):
-        slots = self.slots if self.kind == "4L-mat" else self.slots[:1]
+        slots = self.slots if self.kind in layers.LAYERED_KINDS else self.slots[:1]
         assigned = [{channel: fields[channel].strip() for channel in self.channels
                      if fields[channel].strip()} for fields in slots]
         while len(assigned) > 1 and not assigned[-1]:
@@ -75,6 +76,7 @@ class FolderRecipeEditor:
         self.original, _ = config.exchange.read_recipes()
         self.material_recipe = self.original.get(entry["id"])
         self.confirm_delete = False
+        self.excluded = set(self.expected.get("excluded", ())) if self.expected else set()
         entries = config.folder_recipe_entries(entry)
         if self.expected:
             available = {item["id"]: item for item in entries}
@@ -82,7 +84,7 @@ class FolderRecipeEditor:
             for saved in self.expected["variants"]:
                 item = available.pop(saved["id"], None)
                 entries.append(item if item else catalog.recipe_record(config.root, saved, None))
-            entries.extend(available.values())
+            entries.extend(item for key, item in available.items() if key not in self.excluded)
         self.variations = []
         self.token = uuid4().hex
         for item in entries:
@@ -95,6 +97,8 @@ class FolderRecipeEditor:
         self.menu = None
         self.error = ""
         self.preview_paths = {}
+        self.path_fields = {}
+        self.path_focus = None
         self.preview_exr = set()
 
     @property
@@ -113,6 +117,26 @@ class FolderRecipeEditor:
         self.variations.append(card)
         self.active = len(self.variations) - 1
         self.scroll = float("inf")
+
+    def remove(self, index):
+        if len(self.variations) <= 1:
+            return
+        card = self.variations.pop(index)
+        if not card.recipe["id"].startswith("variant::"):
+            self.excluded.add(card.recipe["id"])
+        self.active = min(self.active - (index < self.active), len(self.variations) - 1)
+        self.token = uuid4().hex
+        self.path_fields.clear()
+        self.path_focus = None
+        self.error = ""
+
+    def path_field(self, key):
+        index, slot, channel = key
+        value = self.variations[index].slots[slot][channel]
+        field = self.path_fields.get(key)
+        if field is None or field.text != value:
+            field = self.path_fields[key] = TextField(value)
+        return field
 
     def browse(self, browser, index, channel):
         card = self.variations[index]
@@ -147,10 +171,16 @@ class FolderRecipeEditor:
         result = []
         for index, card in enumerate(self.variations, 1):
             recipe = card.payload()
-            if recipe["id"] not in self.original and any(not slot["maps"].get("Diffuse") for slot in recipe["layers"]):
-                raise ValueError(tr("Variant {number} needs a Diffuse map in each used layer.", number=index))
+            former = self.original.get(recipe["id"], {}).get("layers", ())
+            for slot, layer in enumerate(recipe["layers"]):
+                maps = layer["maps"]
+                if not maps.get("Diffuse") and not (slot < len(former) and maps == former[slot]["maps"]):
+                    raise ValueError(tr("Variant {number} needs a Diffuse map in each used layer.", number=index))
             result.append(recipe)
-        return {"schema": 1, "folder": self.folder, "variants": result}
+        result = {"schema": 1, "folder": self.folder, "variants": result}
+        if self.excluded:
+            result["excluded"] = sorted(self.excluded)
+        return result
 
 
 class RTC_OT_choose_recipe_texture(bpy.types.Operator, ImportHelper):

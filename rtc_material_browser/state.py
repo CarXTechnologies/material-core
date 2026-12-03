@@ -25,6 +25,7 @@ WORKER_STATUS = {
     "preview_exr": "Loading texture preview…",
     "layer_cover": "Preparing 4L preview…",
     "gallery_cover": "Preparing large cover…",
+    "variant_sphere": "Preparing variant preview…",
 }
 
 
@@ -98,6 +99,7 @@ class State:
         self.live_maps = {}
         self.map_stamps = {}
         self.gallery_covers = {}
+        self.variant_spheres = {}
         self.queue = deque()
         self.job = None
         self.author_queue = deque()
@@ -165,6 +167,7 @@ class State:
                 former = self.entries.get(entry["id"])
                 if former and former.get("preview_inputs") != entry.get("preview_inputs"):
                     self.gallery_covers.pop(entry["id"], None)
+                    self.variant_spheres.pop(entry["id"], None)
             self.entries = {entry["id"]: entry for entry in entries}
             def indexing_settings(entries):
                 return {key: (value.get("layers"), value.get("shader_type")) for key, value in entries.items()
@@ -201,7 +204,7 @@ class State:
             for key, preset in reversed(tuple(recipes.items())):
                 try:
                     refs = layers.resolve_references(self.entries, source_aliases, preset)
-                    record = layers.compose(self.entries, refs, key, preset["name"])
+                    record = layers.compose(self.entries, refs, key, preset["name"], kind=preset.get("kind", "4L-mat"))
                     first = self.entries[refs[0][0]]
                 except (KeyError, TypeError, ValueError):
                     continue
@@ -288,7 +291,7 @@ class State:
         catalog.write_json(self.presets_file, current)
         self.refresh()
 
-    def save_preset(self, name, refs, collection=FAVORITES):
+    def save_preset(self, name, refs, collection=FAVORITES, *, kind="4L-mat"):
         name = name.strip()
         if not name:
             raise ValueError("Enter a name for the 4L material.")
@@ -298,8 +301,8 @@ class State:
                for preset in (*current.values(), *self.shared_presets.values(), *shared.values())):
             raise ValueError("A saved 4L material already uses that name.")
         key = f"preset::{uuid.uuid4().hex}"
-        record = layers.compose(self.entries, refs, key, name)
-        recipe = {"name": name, "refs": record["layer_refs"],
+        record = layers.compose(self.entries, refs, key, name, kind=kind)
+        recipe = {"name": name, "kind": kind, "refs": record["layer_refs"],
                   "diffuse": [next(iter(group["maps"].get("Diffuse", ())), None)
                               for group in record["groups"].values()]}
         if collection == FAVORITES:
@@ -364,7 +367,8 @@ class State:
 
     def save_folder_recipe(self, recipe, expected, original):
         current, _ = self.exchange.read_recipes()
-        if any(current.get(variant["id"]) != original.get(variant["id"]) for variant in recipe["variants"]):
+        edited = {variant["id"] for variant in recipe["variants"]} | set(recipe.get("excluded", ()))
+        if any(current.get(key) != original.get(key) for key in edited):
             raise ValueError("The shared recipe changed. Reopen it before saving.")
         for variant in recipe["variants"]:
             self.validate_recipe_maps(variant, original.get(variant["id"]))
@@ -530,13 +534,17 @@ class State:
             self.enqueue("live_maps" if live else "strip", "", str(self.root), str(self.cache),
                          json.dumps(needed), priority=live)
 
-    def gallery_cover(self, entry):
+    def gallery_cover(self, entry, *, sphere=False):
         key = entry["id"]
-        if key not in self.gallery_covers:
+        storage = self.variant_spheres if sphere else self.gallery_covers
+        if key not in storage:
+            if sphere:
+                storage[key] = None
             recipe = {"record": {field: entry[field] for field in ("kind", "groups")},
                       "metadata": self.metadata.get(key, {})}
             recipe["record"]["recipe"] = entry.get("recipe", False)
-            self.enqueue("gallery_cover", key, str(self.root), str(self.cache), json.dumps(recipe))
+            self.enqueue("variant_sphere" if sphere else "gallery_cover",
+                         key, str(self.root), str(self.cache), json.dumps(recipe))
 
     def advance(self):
         redraw = self.refresh()
@@ -586,9 +594,10 @@ class State:
                 if operation in {"strip", "live_maps"}:
                     storage = self.live_maps if operation == "live_maps" else self.map_thumbnails
                     storage.update(json.loads(output))
-                if operation == "gallery_cover":
+                if operation in {"gallery_cover", "variant_sphere"}:
                     result = json.loads(output)
-                    self.gallery_covers[key] = self.cache / result["thumb"] if result["preview_type"] == "generated" else None
+                    storage = self.variant_spheres if operation == "variant_sphere" else self.gallery_covers
+                    storage[key] = self.cache / result["thumb"] if result["preview_type"] == "generated" else None
                 if operation == "layer_cover" and key in self.presets:
                     self.update_preset(key, {"preview": json.loads(output)["thumb"]})
                 if operation in {"scan", "author", "authors"}:

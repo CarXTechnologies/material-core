@@ -6,7 +6,7 @@ from pathlib import Path
 import bpy
 
 from .catalog import material_kind, source_path, uses_opacity_map
-from .layers import LAYER_CHANNELS, LIMIT, layer_keys
+from .layers import LAYER_CHANNELS, LAYER_DECAL, LAYERED_KINDS, LIMIT, layer_keys
 
 LOCAL_MAPS = {"Diffuse", "Normal", "Roughness", "Alpha", "aoMap"}
 BUNDLED_SHADER = Path(__file__).with_name("assets") / "RenderCore_Shader.blend"
@@ -28,10 +28,10 @@ def plan(record, metadata):
         raise ValueError("Resolve the unconfirmed texture maps in Edit recipe before applying.")
     kind = material_kind(record, metadata)
     groups = record["groups"]
-    layers = layer_keys(record, metadata) if kind == "4L-mat" else list(groups)
+    layers = layer_keys(record, metadata) if kind in LAYERED_KINDS else list(groups)
     if not layers:
         raise ValueError("No usable texture layers.")
-    if kind == "4L-mat":
+    if kind in LAYERED_KINDS:
         # RenderCore always evaluates the four vertex-color blend slots.
         layers = [*layers, *([layers[0]] * (LIMIT - len(layers)))]
     images = {}
@@ -39,7 +39,7 @@ def plan(record, metadata):
         for channel, candidates in groups[key]["maps"].items():
             if channel not in {"Diffuse", "Normal", "Roughness", "Alpha", "aoMap", "Metalic", "Emission"}:
                 continue
-            if kind == "4L-mat" and channel not in LAYER_CHANNELS:
+            if kind in LAYERED_KINDS and channel not in LAYER_CHANNELS:
                 continue
             if channel == "Alpha" and (kind == "Standart" or
                                        (kind == "Decal" and not uses_opacity_map(groups[key]))):
@@ -52,6 +52,10 @@ def plan(record, metadata):
         if "Alpha (01)" not in images:
             images["Alpha (01)"] = images["Diffuse (01)"]
         mode = "Decal_Alpha-blend"
+    elif kind == LAYER_DECAL:
+        for number in range(1, len(layers) + 1):
+            images.setdefault(f"Alpha ({number:02})", images[f"Diffuse ({number:02})"])
+        mode = "4 Layer Decal Alpha-blend"
     else:
         mode = "4 Layers"
     return mode, images
@@ -115,7 +119,7 @@ def build(root, shader_path, record, metadata):
         shader.location = (0, 200)
         shader.inputs["ShaderType"].default_value = mode
         shader.inputs["CollisionType"].default_value = "Disable"
-        slots = LIMIT if mode == "4 Layers" else 1
+        slots = LIMIT if mode.startswith("4 Layer") else 1
         for slot in range(1, slots + 1):
             socket = f"Normal ({slot:02})"
             normal = shader.inputs.get(socket)
@@ -140,7 +144,7 @@ def build(root, shader_path, record, metadata):
             node.image = image
             node.label = socket
             node.location = (-330 - (index // 4) * 250, 250 - (index % 4) * 265)
-            channel = "Alpha" if mode.startswith("Decal") and socket == "Alpha (01)" and color_space == "sRGB" else "Color"
+            channel = "Alpha" if socket.startswith("Alpha (") and color_space == "sRGB" else "Color"
             tree.links.new(node.outputs[channel], target)
         material["rtc_catalog_id"] = record["id"]
         material["rtc_catalog_recipe"] = identity
